@@ -1,0 +1,29 @@
+{
+  "site": {
+    "title": "Artist Name",
+    "description": "",
+    "lang": "en",
+    "intro": "A short line about the artist.",
+    "email": "",
+    "links": [],
+    "footer": ""
+  },
+  "sections": [{ "id": "work", "title": "Work" }],
+  "works": [
+    {
+      "id": "example-work",
+      "title": "Example work",
+      "year": "2026",
+      "section": "work",
+      "tags": [],
+      "visible": true,
+      "text": ["Replace this with a real work."],
+      "details": [{ "label": "Medium", "value": "Oil on linen" }],
+      "cover": null,
+      "media": []
+    }
+  ],
+  "pages": [
+    { "id": "about", "title": "About", "blocks": [{ "type": "text", "text": "About the artist." }] }
+  ]
+}

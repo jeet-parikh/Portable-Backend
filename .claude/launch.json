@@ -1,0 +1,44 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "rebuilt-site",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "importer/runs/mm3/site",
+        "run",
+        "preview",
+        "--",
+        "--port",
+        "4392",
+        "--host",
+        "127.0.0.1"
+      ],
+      "port": 4392
+    },
+    {
+      "name": "quick-preview",
+      "runtimeExecutable": "importer/runs/quick/site/node_modules/.bin/astro",
+      "runtimeArgs": [
+        "preview",
+        "--force",
+        "--root",
+        "importer/runs/quick/site",
+        "--port",
+        "4400",
+        "--host",
+        "127.0.0.1"
+      ],
+      "port": 4400
+    },
+    {
+      "name": "portable-app",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "app/server.mjs"
+      ],
+      "port": 4500
+    }
+  ]
+}

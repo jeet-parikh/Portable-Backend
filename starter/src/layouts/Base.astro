@@ -1,0 +1,58 @@
+---
+import '../styles/tokens.css';
+import '../styles/theme.css';
+import { site, pages, sections, works } from '../lib/content';
+import { design } from '../lib/design';
+interface Props { title?: string; description?: string; home?: boolean }
+const { title, description, home = false } = Astro.props;
+const fullTitle = title ? `${title} – ${site.title}` : site.title;
+const used = sections.filter((s) => works.some((w) => w.section === s.id));
+const chips = design.nav.style === 'chips';
+const hasContact = pages.some((p) => /contact/i.test(p.id));
+---
+<!doctype html>
+<html lang={site.lang ?? 'en'} data-nav={design.nav.placement} data-nav-align={design.nav.align} data-nav-style={design.nav.style}
+      data-grid={design.grid.kind} data-caption={design.grid.caption} data-intro={design.intro}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{fullTitle}</title>
+    <meta name="description" content={description ?? site.description ?? ''} />
+    {site.favicon && <link rel="icon" href={site.favicon} />}
+  </head>
+  <body>
+    <header class="head">
+      {chips && site.intro
+        ? <p class="intro" data-portable="site.intro">{site.intro}</p>
+        : (
+          <a class="brand" href="/" data-portable="site.title">
+            {design.logo
+              ? <img src={design.logo.src} width={design.logo.width} height={design.logo.height} alt={site.title} />
+              : site.title}
+          </a>
+        )}
+      <nav class="menu">
+        {used.length > 1 && (
+          <div class="menu-group" data-filter>
+            <a class="menu-link" href="/" data-section="" aria-current={home ? 'true' : undefined}>All</a>
+            {used.map((s) => <a class="menu-link" href={`/#${s.id}`} data-section={s.id}>{s.title}</a>)}
+          </div>
+        )}
+        {design.nav.listWorks && (
+          <div class="menu-group">
+            {works.map((w) => <a class="menu-link" href={`/${w.id}/`} aria-current={title === w.title ? 'true' : undefined}>{w.title}</a>)}
+          </div>
+        )}
+        <div class="menu-group">
+          {pages.map((p) => <a class="menu-link" href={`/${p.id}/`} aria-current={title === p.title ? 'true' : undefined}>{p.title}</a>)}
+          {site.email && !hasContact && <a class="menu-link" href={`mailto:${site.email}`}>Email</a>}
+        </div>
+      </nav>
+    </header>
+    <main><slot /></main>
+    <footer class="foot">
+      <span data-portable="site.footer">{site.footer}</span>
+      <span>{site.links?.map((l, i) => <>{i > 0 && ' · '}<a href={l.href}>{l.label}</a></>)}</span>
+    </footer>
+  </body>
+</html>

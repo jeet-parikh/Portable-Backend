@@ -1,0 +1,18 @@
+---
+import type { Media } from '../lib/content';
+interface Props { media: Media; sizes?: string; eager?: boolean; class?: string }
+const { media, sizes = '100vw', eager = false, class: cls } = Astro.props;
+---
+{media.type === 'image' && (
+  <img class={cls} src={media.src} srcset={media.srcset} sizes={media.srcset ? sizes : undefined}
+       width={media.width} height={media.height} alt={media.alt ?? ''}
+       loading={eager ? 'eager' : 'lazy'} decoding="async" />
+)}
+{media.type === 'video' && (
+  <video class={cls} src={media.src} poster={media.poster} width={media.width} height={media.height}
+         autoplay muted loop playsinline></video>
+)}
+{media.type === 'embed' && (
+  <iframe class={cls} src={media.src} loading="lazy" allowfullscreen
+          style={`aspect-ratio:${media.width ?? 16}/${media.height ?? 9};width:100%;border:0`}></iframe>
+)}

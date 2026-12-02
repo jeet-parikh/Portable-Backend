@@ -1,0 +1,472 @@
+#!/usr/bin/env node
+// Instant theme: measure the original's look from the crawl and write it as
+// design tokens plus a few layout choices. No model, no screenshots; about a
+// second.
+//
+//   node src/theme.mjs runs/<host>
+//
+// Reads  crawl DOM captures (home, the works index, a handful of work pages)
+// Writes site/src/styles/tokens.css   numbers: colours, type, spacing, columns
+//        site/src/design.json         choices: menu placement and style, logo,
+//                                     grid kind, caption kind, work-page layout
+//        site/public/fonts/*          openly licensed fonts, self-hosted
+//        extract/theme.json           everything above plus what it was based on
+//
+// The starter's templates read both files, so the first preview already has
+// the original's structure (sidebar or top menu, masonry or even grid, one
+// column of pictures or several). Exact layout is the rebuild agent's job.
+
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readDom, idForHref, imageKey } from './dom.mjs';
+
+const readJson = async (f) => JSON.parse(await readFile(f, 'utf8'));
+const median = (a) => (a.length ? [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)] : null);
+const px = (v) => (typeof v === 'string' && v.endsWith('px') ? parseFloat(v) : null);
+const round = (v, d = 2) => Math.round(v * 10 ** d) / 10 ** d;
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+// Most common value, weighted.
+function mode(items, key, weight = () => 1) {
+  const tally = new Map();
+  for (const it of items) {
+    const k = key(it);
+    if (k == null || k === '') continue;
+    tally.set(k, (tally.get(k) || 0) + weight(it));
+  }
+  return [...tally.entries()].sort((a, b) => b[1] - a[1]);
+}
+const top = (items, key, weight) => mode(items, key, weight)[0]?.[0];
+const lum = (c) => { const m = (c || '').match(/[\d.]+/g)?.map(Number) || [0, 0, 0]; return 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2]; };
+const alpha = (c) => { const m = (c || '').match(/[\d.]+/g)?.map(Number) || []; return m.length >= 4 ? m[3] : 1; };
+
+// Commercial families mapped to the closest openly licensed one. Checked only
+// when the original's family is not itself on Google Fonts.
+const SUBSTITUTES = [
+  [/mono|courier|menlo|consolas|typewriter/i, 'IBM Plex Mono'],
+  [/futura|avenir|circular|gotham|proxima|brandon|century gothic|poppins|good.?sans|sofia|gilroy|cera|euclid/i, 'Jost'],
+  [/morion|recoleta|cooper|windsor|souvenir/i, 'Fraunces'],
+  [/times|garamond|caslon|georgia|baskerville|tiempos|lyon|canela|freight|minion|sabon|bodoni|didot|palatino|editorial|ogg|romana|serif$/i, 'EB Garamond'],
+  [/riforma|suisse|helvetica|haas|akzidenz|arial|s[öo]hne|untitled sans|founders|univers|aktiv|graphik|sf pro|system-ui|grotesk|neue|diatype|inter/i, 'Inter'],
+];
+const GENERIC_FAMILY = /^(sans-serif|serif|monospace|system-ui|ui-sans-serif|ui-serif|inherit|-apple-system|blinkmacsystemfont|cursive|fantasy)$/i;
+function substituteFor(family, stack) {
+  for (const [re, name] of SUBSTITUTES) if (re.test(family)) return name;
+  if (/monospace/i.test(stack)) return 'IBM Plex Mono';
+  if (/(^|[^-])serif/i.test(stack)) return 'EB Garamond';
+  return 'Inter';
+}
+const fallbackStack = (name) => (/mono/i.test(name) ? 'ui-monospace, Menlo, monospace' : /garamond|fraunces|serif/i.test(name) ? "Georgia, 'Times New Roman', serif" : "system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif");
+
+const fontCache = new Map();
+// Fetch one family/weight from Google Fonts for self-hosting. Returns @font-face CSS or null.
+async function fetchFont(family, weight, fontsDir) {
+  const id = `${family}|${weight}`;
+  if (fontCache.has(id)) return fontCache.get(id);
+  const job = (async () => {
+    const url = `https://fonts.googleapis.com/css2?family=${encodeURIComponent(family).replace(/%20/g, '+')}:wght@${weight}&display=swap`;
+    try {
+      const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36' }, signal: AbortSignal.timeout(5000) });
+      if (!res.ok) return null;
+      const css = await res.text();
+      const faces = await Promise.all([...css.matchAll(/\/\*\s*([\w-]+)\s*\*\/\s*@font-face\s*{([^}]*)}/g)].map(async (m) => {
+        if (!['latin', 'latin-ext'].includes(m[1])) return null;
+        const src = m[2].match(/url\((https:[^)]+\.woff2)\)/)?.[1];
+        const range = m[2].match(/unicode-range:\s*([^;]+);/)?.[1];
+        if (!src) return null;
+        const file = `${family.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${weight}-${m[1]}.woff2`;
+        const bin = await fetch(src, { signal: AbortSignal.timeout(8000) });
+        if (!bin.ok) return null;
+        await mkdir(fontsDir, { recursive: true });
+        await writeFile(path.join(fontsDir, file), Buffer.from(await bin.arrayBuffer()));
+        return `@font-face { font-family: '${family}'; font-style: normal; font-weight: ${weight}; font-display: swap; src: url('/fonts/${file}') format('woff2');${range ? ` unicode-range: ${range};` : ''} }`;
+      }));
+      const ok = faces.filter(Boolean);
+      return ok.length ? ok.join('\n') : null;
+    } catch {
+      return null;
+    }
+  })();
+  fontCache.set(id, job);
+  return job;
+}
+
+// Resolve a measured font stack to something this site may serve: the same
+// family if it is open, else the closest open match.
+async function resolveFont(stack, weight, fontsDir, traits = {}) {
+  const families = (stack || 'sans-serif').split(',').map((f) => f.replace(/["']/g, '').trim()).filter(Boolean);
+  const family = families.find((f) => !GENERIC_FAMILY.test(f)) || families[0] || 'sans-serif';
+  const w = clamp(Math.round((Number(weight) || 400) / 100) * 100, 100, 900);
+  let used = family, faces = GENERIC_FAMILY.test(family) ? null : await fetchFont(family, w, fontsDir);
+  if (!faces && !GENERIC_FAMILY.test(family)) faces = await fetchFont(family, 400, fontsDir);
+  let substituted = false;
+  if (!faces) {
+    used = substituteFor(family, stack || '');
+    // An unfamiliar family: go by what its letters look like.
+    const t = traits[stack];
+    if (t && !SUBSTITUTES.some(([re]) => re.test(family))) used = t.mono ? 'IBM Plex Mono' : t.serif ? 'EB Garamond' : 'Inter';
+    substituted = true;
+    faces = (await fetchFont(used, w, fontsDir)) || (await fetchFont(used, 400, fontsDir));
+  }
+  return { faces, name: faces ? used : 'system', css: faces ? `'${used}', ${fallbackStack(used)}` : fallbackStack(used), original: family, substituted: substituted || !faces };
+}
+
+// Group rectangles that share a horizontal band into rows.
+function rowsOf(rects) {
+  const rows = [];
+  for (const r of [...rects].sort((a, b) => a.y - b.y || a.x - b.x)) {
+    const row = rows.find((g) => { const o = Math.min(g.bottom, r.y + r.h) - Math.max(g.top, r.y); return o > Math.min(g.bottom - g.top, r.h) * 0.5; });
+    if (row) { row.items.push(r); row.top = Math.min(row.top, r.y); row.bottom = Math.max(row.bottom, r.y + r.h); }
+    else rows.push({ top: r.y, bottom: r.y + r.h, items: [r] });
+  }
+  return rows;
+}
+// Distinct left edges, tolerant of a few pixels.
+function columnsOf(rects, tol = 20) {
+  const xs = [];
+  for (const r of [...rects].sort((a, b) => a.x - b.x)) {
+    const c = xs.find((c) => Math.abs(c.x - r.x) <= tol);
+    if (c) c.items.push(r); else xs.push({ x: r.x, items: [r] });
+  }
+  return xs;
+}
+
+// The pages whose true layout the theme is measured from: the home page, the
+// pages that list works, and a spread of work pages.
+export async function layoutTargets(run) {
+  const { pages } = await readJson(path.join(run, 'extract', 'pages.json'));
+  const content = await readJson(path.join(run, 'site', 'content', 'site.json'));
+  const draft = await readJson(path.join(run, 'extract', 'draft.json')).catch(() => ({ home: {} }));
+  const pageById = new Map(pages.map((p) => [p.id, p]));
+  const shown = content.works.filter((w) => w.visible !== false && pageById.get(w.id) && !pageById.get(w.id).synthetic);
+  const ranked = [...shown].sort((a, b) => (b.media.length >= 2) - (a.media.length >= 2));
+  const n = Math.min(4, ranked.length);
+  const works = [...new Set(Array.from({ length: n }, (_, i) => ranked[Math.floor((i * ranked.length) / n)]))];
+  const indexes = (draft.home?.skip || []).map((id) => pageById.get(id)).filter(Boolean).slice(0, 2);
+  return { works: works.map((w) => w.id), urls: ['/', ...indexes.map((p) => new URL(p.url).pathname), ...works.map((w) => new URL(pageById.get(w.id).url).pathname)] };
+}
+
+export async function buildTheme(run) {
+  const { home, pages, origin, covers = {}, chrome = [] } = await readJson(path.join(run, 'extract', 'pages.json'));
+  const content = await readJson(path.join(run, 'site', 'content', 'site.json'));
+  const draft = await readJson(path.join(run, 'extract', 'draft.json')).catch(() => ({ home: {} }));
+  const fontsDir = path.join(run, 'site', 'public', 'fonts');
+  const chromeKeys = new Set(chrome);
+  const pageById = new Map(pages.map((p) => [p.id, p]));
+  // A layout capture (real pictures and fonts) when there is one, else the content pass.
+  const loadDom = (dir) => readDom(path.join(run, 'crawl', dir, 'dom-layout.json')).catch(() => readDom(path.join(run, 'crawl', dir, 'dom-desktop.json'))).catch(() => null);
+  const homeDom = await loadDom(home);
+  const vw = homeDom.viewport.w, vh = homeDom.viewport.h;
+  const idOf = (href) => (href ? idForHref(href, origin) : null);
+  // What belongs to a page itself: when a work opens as a panel over the index, only the panel.
+  const own = (dom) => (dom.overlay ? dom.nodes.filter((n) => n.inOverlay) : dom.nodes);
+  const isCookie = (n) => /cookie|consent|privacy policy|datenschutz/i.test(n.text || '');
+  const textsOf = (nodes) => nodes.filter((n) => n.text && n.style && !n.hidden && !isCookie(n));
+
+  // ----- sample pages: a spread of work pages, which is where visitors spend their time
+  const shown = content.works.filter((w) => w.visible !== false && pageById.get(w.id) && !pageById.get(w.id).synthetic);
+  const onePage = !!pageById.get(content.works.find((w) => w.visible !== false)?.id)?.synthetic;
+  const targets = await layoutTargets(run);
+  const pick = targets.works.map((id) => shown.find((w) => w.id === id)).filter(Boolean);
+  const samples = (await Promise.all(pick.map(async (w) => ({ work: w, dom: await loadDom(pageById.get(w.id).dir) })))).filter((s) => s.dom);
+  const traits = Object.assign({}, ...[homeDom, ...samples.map((s) => s.dom)].map((d) => d.fontTraits || {}));
+
+  // ----- colour and body type
+  const homeTexts = textsOf(homeDom.nodes);
+  const sampleTexts = samples.flatMap((s) => textsOf(own(s.dom)));
+  const allTexts = [...homeTexts, ...sampleTexts];
+  const chars = (n) => n.text.length;
+  let body = allTexts.filter((n) => !n.href && n.text.length >= 60);
+  if (body.reduce((s, n) => s + chars(n), 0) < 300) body = allTexts.filter((n) => !n.href);
+  if (!body.length) body = allTexts;
+  const fontSize = Number(top(body, (n) => px(n.style.fontSize), chars)) || 16;
+  const atSize = body.filter((n) => px(n.style.fontSize) === fontSize);
+  const weight = Number(top(atSize, (n) => n.style.fontWeight, chars)) || 400;
+  const lh = top(atSize, (n) => px(n.style.lineHeight), chars);
+  const lineHeight = lh ? clamp(round(lh / fontSize), 1, 2) : 1.4;
+  const ls = Number(top(atSize, (n) => px(n.style.letterSpacing) ?? 0, chars)) || 0;
+  const bodyStack = top(atSize, (n) => n.style.fontFamily, chars) || 'sans-serif';
+
+  // Background: the pages visitors read (work pages) outvote a splash home page.
+  const bgVotes = mode([...samples.map((s) => s.dom.background), homeDom.background].filter(Boolean), (c) => c);
+  let bg = bgVotes[0]?.[0] || 'rgb(255, 255, 255)';
+  if (alpha(bg) < 0.5) bg = 'rgb(255, 255, 255)';
+  const bgLum = lum(bg);
+  const colourVotes = mode(body.length >= 3 ? body : allTexts, (n) => n.style.color, chars).filter(([c]) => alpha(c) > 0.3);
+  const readable = colourVotes.filter(([c]) => Math.abs(lum(c) - bgLum) >= 70);
+  const fg = readable[0]?.[0] || (bgLum > 128 ? 'rgb(17, 17, 17)' : 'rgb(240, 240, 240)');
+  // Secondary text: another colour the site really uses, if it is quieter than the main one.
+  const allVotes = mode(allTexts, (n) => n.style.color, chars).filter(([c]) => alpha(c) > 0.3 && c !== fg && Math.abs(lum(c) - bgLum) >= 45);
+  const quieter = allVotes.find(([c]) => Math.abs(lum(c) - bgLum) < Math.abs(lum(fg) - bgLum) - 20);
+  const muted = quieter ? quieter[0] : `color-mix(in srgb, ${fg} 60%, ${bg})`;
+
+  // ----- menu: which links, where they sit, how they are drawn
+  const inbound = new Map();
+  for (const p of pages) for (const id of new Set((p.links || []).map((l) => idOf(l.href)).filter(Boolean))) inbound.set(id, (inbound.get(id) || 0) + 1);
+  const navIds = new Set([...inbound].filter(([id, n]) => pages.length >= 4 && n >= pages.length * 0.7 && id !== 'home').map(([id]) => id));
+  const pageIds = new Set(content.pages.map((p) => p.id));
+  const menuDom = samples.find((s) => !s.dom.overlay)?.dom || homeDom;
+  const navNodesIn = (dom) => dom.nodes.filter((n) => n.text && n.href && !n.hidden && n.text.trim().length <= 30 && (navIds.has(idOf(n.href)) || pageIds.has(idOf(n.href))));
+  let navNodes = navNodesIn(menuDom);
+  if (navNodes.length < 2) navNodes = navNodesIn(homeDom);
+  if (navNodes.length < 2) navNodes = homeDom.nodes.filter((n) => n.text && n.href && !n.hidden && n.text.trim().length <= 24 && (n.rect.y < 140 || n.rect.x < vw * 0.2) && n.rect.y < vh);
+  const nav = { placement: 'top', align: 'split', style: 'plain' };
+  let sideWidth = 0;
+  if (navNodes.length >= 3) {
+    const stacked = columnsOf(navNodes.map((n) => n.rect), 40).sort((a, b) => b.items.length - a.items.length)[0];
+    const distinctY = new Set(stacked.items.map((r) => Math.round(r.y / 6))).size;
+    if (stacked.items.length >= Math.max(3, navNodes.length * 0.6) && distinctY >= stacked.items.length * 0.8 && stacked.x < vw * 0.3) {
+      nav.placement = 'side';
+      sideWidth = Math.max(...stacked.items.map((r) => r.x + Math.min(r.w, 260)));
+    } else {
+      const minX = Math.min(...navNodes.map((n) => n.rect.x)), maxX = Math.max(...navNodes.map((n) => n.rect.x + n.rect.w));
+      const mid = (minX + maxX) / 2;
+      nav.align = Math.abs(mid - vw / 2) < vw * 0.08 ? 'center' : minX > vw * 0.45 ? 'split' : maxX < vw * 0.6 ? 'left' : 'split';
+    }
+  }
+  const painted = navNodes.filter((n) => n.box?.bg && alpha(n.box.bg) > 0.2).length;
+  if (navNodes.length && painted >= navNodes.length * 0.5) nav.style = 'chips';
+  // Chips also when most of the home page's controls sit on painted pills.
+  const pillBoxes = (homeDom.boxes || []).filter((b) => b.tag !== 'body' && b.bg && alpha(b.bg) > 0.2 && b.rect.h < 44 && b.rect.w < 400);
+  const inBox = (n) => pillBoxes.some((b) => n.rect.x >= b.rect.x - 2 && n.rect.x + n.rect.w <= b.rect.x + b.rect.w + 2 && n.rect.y >= b.rect.y - 2 && n.rect.y + n.rect.h <= b.rect.y + b.rect.h + 2);
+  const pills = homeDom.nodes.filter((n) => n.text && !n.hidden && n.text.length <= 20 && n.rect.h < 40 && ((n.box?.bg && alpha(n.box.bg) > 0.2) || inBox(n)));
+  if (pills.length >= 4) nav.style = 'chips';
+  const navStyle = (k, d) => top(navNodes, (n) => n.style?.[k]) ?? d;
+  const navSize = px(navStyle('fontSize', `${fontSize}px`)) || fontSize;
+  const navTransform = navStyle('textTransform', 'none');
+  const navSpacing = px(navStyle('letterSpacing', '0px')) || 0;
+  const navWeight = Number(navStyle('fontWeight', weight)) || weight;
+  const navStack = navStyle('fontFamily', bodyStack);
+
+  // ----- wordmark: a logo picture or the site's name as text
+  const isHome = (n) => n.href && idOf(n.href) === 'home';
+  const headerZone = (n) => (nav.placement === 'side' ? n.rect.x < Math.max(sideWidth + 60, vw * 0.3) && n.rect.y < vh : n.rect.y < 260);
+  const logoNode = [menuDom, homeDom].flatMap((d) => d.nodes.filter((n) => n.tag === 'img' && n.src && !n.src.startsWith('data:') && !n.hidden && headerZone(n) && n.rect.w >= 36 && n.rect.w <= 640 && n.rect.h >= 16 && n.rect.h <= 320
+    && (isHome(n) || (chromeKeys.has(imageKey(n.src)) && !n.href && n.rect.w >= 70))))[0];
+  const titleNode = [menuDom, homeDom].flatMap((d) => d.nodes.filter((n) => n.text && !n.hidden && isHome(n) && headerZone(n) && n.text.trim().length <= 40))[0];
+  const logo = logoNode ? { src: logoNode.src, width: Math.round(logoNode.rect.w), height: Math.round(logoNode.rect.h), alt: content.site.title } : null;
+  const titleSize = titleNode ? clamp(px(titleNode.style.fontSize) || fontSize, 10, 72) : fontSize;
+  const titleWeight = titleNode ? Number(titleNode.style.fontWeight) || weight : weight;
+  const titleStack = titleNode?.style.fontFamily || bodyStack;
+  const titleTransform = titleNode?.style.textTransform || 'none';
+  const titleSpacing = titleNode ? px(titleNode.style.letterSpacing) || 0 : 0;
+  const titleLine = titleNode ? clamp(round((px(titleNode.style.lineHeight) || titleSize * 1.2) / titleSize), 0.9, 1.6) : 1.2;
+
+  // ----- headings on work pages
+  const headingNodes = samples.map((s) => {
+    const title = (s.work.title || '').trim().toLowerCase();
+    const cands = textsOf(own(s.dom)).filter((n) => !n.href && n.text.trim().length <= 120);
+    return cands.find((n) => title && n.text.trim().toLowerCase().split('\n')[0] === title) || null;
+  }).filter(Boolean);
+  const hSize = headingNodes.length ? clamp(median(headingNodes.map((n) => px(n.style.fontSize) || fontSize)), fontSize, 96) : fontSize;
+  const hWeight = Number(top(headingNodes, (n) => n.style.fontWeight)) || weight;
+  const hStack = top(headingNodes, (n) => n.style.fontFamily) || bodyStack;
+  const hTransform = top(headingNodes, (n) => n.style.textTransform) || 'none';
+  const hSpacing = headingNodes.length ? px(top(headingNodes, (n) => n.style.letterSpacing)) || 0 : 0;
+  const hLine = headingNodes.length ? clamp(round((px(top(headingNodes, (n) => n.style.lineHeight)) || hSize * 1.15) / hSize), 0.9, 1.6) : 1.15;
+  const hAlign = top(headingNodes, (n) => n.style.textAlign) === 'center' ? 'center' : 'left';
+  const hColor = top(headingNodes, (n) => n.style.color);
+
+  // ----- intro: a large statement on the home page is part of the look
+  const introNode = homeTexts.filter((n) => !n.href && n.text.length >= 60 && n.rect.y < vh * 1.5).sort((a, b) => (px(b.style.fontSize) || 0) - (px(a.style.fontSize) || 0))[0];
+  const introSize = introNode ? clamp(px(introNode.style.fontSize) || fontSize, fontSize, 72) : fontSize;
+  const introStack = introNode?.style.fontFamily || bodyStack;
+  const introWeight = introNode ? Number(introNode.style.fontWeight) || weight : weight;
+  const introLine = introNode ? clamp(round((px(introNode.style.lineHeight) || introSize * 1.3) / introSize), 1, 1.8) : lineHeight;
+
+  // ----- index grid: measured where the original lists its works
+  const coverKeys = new Map();
+  for (const [id, list] of Object.entries(covers)) for (const c of list) coverKeys.set(c.key, id);
+  const indexDirs = [home, ...(draft.home?.skip || []).map((id) => pageById.get(id)?.dir).filter(Boolean)];
+  let grid = null;
+  for (const dir of indexDirs) {
+    const dom = dir === home ? homeDom : await loadDom(dir);
+    if (!dom) continue;
+    // (Pictures far down a long index are often switched off until scrolled to; their boxes still count.)
+    const imgs = dom.nodes.filter((n) => n.tag === 'img' && n.src && n.rect.w >= 80 && n.rect.h >= 60 && coverKeys.has(imageKey(n.src)));
+    // Slideshows stack several pictures in one place: one per position.
+    const cells = [];
+    for (const n of imgs) if (!cells.some((c) => Math.abs(c.rect.x - n.rect.x) < 8 && Math.abs(c.rect.y - n.rect.y) < 8)) cells.push(n);
+    if (!grid || cells.length > grid.cells.length) grid = { dom, cells };
+  }
+  const g = { cols: 3, gap: 16, ratio: 1, kind: 'even', caption: 'below', basis: 0, left: 0, right: vw };
+  const oneRow = grid && grid.cells.length >= 3 && rowsOf(grid.cells.map((n) => n.rect)).length === 1; // a sideways strip, not a grid
+  if (grid && grid.cells.length >= 5 && !oneRow) {
+    const rects = grid.cells.map((n) => n.rect);
+    const head = rects.filter((r) => r.y < Math.min(...rects.map((x) => x.y)) + 3000);
+    const cols = columnsOf(head).filter((c, _, a) => c.items.length >= Math.max(1, Math.max(...a.map((x) => x.items.length)) * 0.3)).sort((a, b) => a.x - b.x);
+    const rows = rowsOf(head);
+    const perRow = median(rows.map((r) => r.items.length));
+    const w = median(head.map((r) => r.w));
+    g.left = Math.min(...head.map((r) => r.x));
+    g.right = Math.max(...head.map((r) => r.x + r.w));
+    // Gap: the smallest clear space between a picture and the next one to its right in the same row.
+    const gapsX = rows.flatMap((r) => { const it = [...r.items].sort((a, b) => a.x - b.x); return it.slice(1).map((c, i) => c.x - (it[i].x + it[i].w)); }).filter((d) => d > -6 && d < 240);
+    g.gap = gapsX.length ? Math.round(clamp(median(gapsX), 0, 120)) : 16;
+    // Columns: how many pictures of the usual width fit across the grid.
+    g.cols = clamp(Math.round((g.right - g.left + g.gap) / (w + g.gap)), 1, 6);
+    void perRow; void cols;
+    const ratios = head.map((r) => r.w / r.h);
+    const mean = ratios.reduce((s, x) => s + x, 0) / ratios.length;
+    const cv = Math.sqrt(ratios.reduce((s, x) => s + (x - mean) ** 2, 0) / ratios.length) / mean;
+    g.ratio = round(clamp(median(ratios), 0.4, 2.5));
+    // Tiles of differing shapes: masonry. (Rows of differing widths are shown as masonry too.)
+    g.kind = cv > 0.14 && g.cols >= 2 ? 'masonry' : 'even';
+    // Pictures of differing shapes at an even row rhythm sit inside equal cells, not masonry.
+    const tops = rows.map((r) => r.top);
+    const pitches = tops.slice(1).map((t, i) => t - tops[i]).filter((d) => d > 60);
+    const pitch = median(pitches);
+    if (g.kind === 'masonry' && pitches.length >= 3 && pitches.filter((d) => Math.abs(d - pitch) < pitch * 0.04).length >= pitches.length * 0.7) {
+      const colW = (g.right - g.left + g.gap) / g.cols;
+      const gridW = vw - (nav.placement === 'side' ? sideWidth : 0);
+      g.cols = clamp(Math.round(gridW / colW), 1, 6);
+      g.kind = 'even'; g.fit = 'contain';
+      g.ratio = round(clamp((gridW / g.cols) / (pitch - fontSize * lineHeight * 2), 0.5, 2));
+      g.coverPad = `${Math.round(clamp((1 - w / (gridW / g.cols)) / 2, 0, 0.2) * 100)}%`;
+      g.gap = 0;
+    }
+    g.basis = head.length;
+    // Captions: a visible title under the picture, on it, or only on hover.
+    const votes = [];
+    for (const n of grid.cells.slice(0, 24)) {
+      const id = coverKeys.get(imageKey(n.src));
+      const r = n.rect;
+      const labels = grid.dom.nodes.filter((t) => t.text && idOf(t.href) === id);
+      const inside = (t) => t.rect.x >= r.x - 4 && t.rect.x + t.rect.w <= r.x + r.w + 4 && t.rect.y >= r.y - 4 && t.rect.y + t.rect.h <= r.y + r.h + 4;
+      const under = (t) => t.rect.y >= r.y + r.h - 6 && t.rect.y < r.y + r.h + 120 && t.rect.x < r.x + r.w && t.rect.x + t.rect.w > r.x;
+      votes.push(labels.some((t) => !t.hidden && under(t)) ? 'below' : labels.some((t) => !t.hidden && inside(t)) ? 'over' : labels.some((t) => t.hidden || inside(t)) ? 'hover' : 'none');
+    }
+    g.caption = top(votes, (v) => v) || 'below';
+    // In the quick crawl pictures are stand-ins, so boxes sized by the picture
+    // itself collapse. If many did, the proportions seen are not to be trusted.
+  } else {
+    // No measurable pictures: fall back to where the index puts its titles.
+    const known = new Set(shown.map((w) => w.id));
+    const links = homeDom.nodes.filter((n) => n.text && !n.hidden && known.has(idOf(n.href)) && n.rect.y > 140 && !navNodes.includes(n) && (nav.placement !== 'side' || n.rect.x > sideWidth));
+    const lcols = columnsOf(links.map((n) => n.rect), 24).filter((c, _, a) => c.items.length >= Math.max(1, Math.max(...a.map((x) => x.items.length)) * 0.3));
+    const ys = [...new Set(links.map((n) => Math.round(n.rect.y)))].sort((a, b) => a - b);
+    const pitch = median(ys.slice(1).map((y, i) => y - ys[i]).filter((d) => d > 40));
+    if (links.length >= 4 && lcols.length) {
+      g.cols = clamp(lcols.length, 1, 4);
+      const colW = (vw - (nav.placement === 'side' ? sideWidth : 0)) / g.cols;
+      if (pitch && pitch > 80) { g.ratio = round(clamp(colW / (pitch - fontSize * lineHeight * 2), 0.5, 2)); g.kind = 'even'; g.fit = 'contain'; }
+      else g.kind = 'masonry';
+      g.gap = 0;
+      g.basis = links.length;
+    } else {
+      g.cols = shown.length <= 4 ? 2 : 3;
+      g.kind = 'masonry';
+    }
+  }
+
+  // ----- work page: how pictures and words are arranged
+  const wk = { cols: 1, width: 0.7, gap: 16, text: 'above', align: 'center', textWidth: 640, basis: 0 };
+  const perPage = [];
+  for (const s of samples) {
+    const nodes = own(s.dom);
+    const frame = s.dom.overlay ? { x: s.dom.overlay.x || 0, w: s.dom.overlay.w || vw } : { x: nav.placement === 'side' ? sideWidth : 0, w: vw - (nav.placement === 'side' ? sideWidth : 0) };
+    const imgs = nodes.filter((n) => ['img', 'video', 'iframe'].includes(n.tag) && !n.hidden && n.rect.w >= 160 && n.rect.h >= 100 && !(n.src && chromeKeys.has(imageKey(n.src)))).map((n) => n.rect);
+    if (!imgs.length) continue;
+    const rows = rowsOf(imgs);
+    let cols = median(rows.map((r) => r.items.length));
+    const carousel = cols > 4 || (rows.length === 1 && imgs.length >= 4);
+    if (carousel) cols = 1;
+    const w = median(imgs.map((r) => r.w));
+    const left = Math.min(...imgs.map((r) => r.x)), right = Math.max(...imgs.map((r) => r.x + r.w));
+    const span = carousel ? Math.min(w, frame.w) : right - left;
+    const texts = textsOf(nodes).filter((n) => !n.href && n.text.length >= 2 && !navNodes.some((v) => v.text === n.text));
+    const bodyTexts = texts.filter((n) => n.text.length >= 40);
+    const tb = bodyTexts.length ? bodyTexts : texts.filter((n) => n.text.trim().toLowerCase().startsWith((s.work.title || '\u0000').toLowerCase()));
+    let text = 'above';
+    if (tb.length) {
+      const tl = Math.min(...tb.map((n) => n.rect.x)), tr = Math.max(...tb.map((n) => n.rect.x + Math.min(n.rect.w, 900)));
+      const ty = median(tb.map((n) => n.rect.y));
+      const firstY = Math.min(...imgs.map((r) => r.y)), lastY = Math.max(...imgs.map((r) => r.y + r.h));
+      if (!carousel && tr <= left + 8 && ty < lastY) text = 'left';
+      else if (!carousel && tl >= right - 8 && ty < lastY) text = 'right';
+      else text = ty <= firstY + 20 ? 'above' : 'below';
+    }
+    const centred = Math.abs((left + right) / 2 - (frame.x + frame.w / 2)) < frame.w * 0.06;
+    const colGaps = rows.filter((r) => r.items.length >= 2).flatMap((r) => r.items.slice(1).map((it, i) => it.x - (r.items[i].x + r.items[i].w))).filter((d) => d >= 0 && d < 160);
+    const rowGaps = rows.slice(1).map((r, i) => r.top - rows[i].bottom).filter((d) => d >= 0 && d < 300);
+    perPage.push({ cols, width: clamp(span / frame.w, 0.25, 1), gap: median(colGaps.length ? colGaps : rowGaps) ?? 16, text, align: centred ? 'center' : 'left', textWidth: tb.length ? median(tb.map((n) => n.rect.w)) : 640 });
+  }
+  if (perPage.length) {
+    wk.cols = clamp(Math.round(top(perPage, (p) => p.cols)), 1, 4);
+    wk.width = round(median(perPage.map((p) => p.width)));
+    wk.gap = Math.round(clamp(median(perPage.map((p) => p.gap)), 0, 80));
+    wk.text = top(perPage, (p) => p.text);
+    wk.align = top(perPage, (p) => p.align);
+    wk.textWidth = Math.round(clamp(median(perPage.map((p) => p.textWidth)), 240, 900));
+    wk.basis = perPage.length;
+  }
+
+  // ----- page padding and sidebar
+  const leftEdges = [...homeTexts, ...sampleTexts].map((n) => n.rect.x).filter((x) => x > 0 && x < 160);
+  const measured = g.basis > 0 && g.right > g.left && !g.fit;
+  const pad = Math.round(clamp(measured && nav.placement !== 'side' ? Math.min(g.left, median(leftEdges) ?? g.left) : median(leftEdges) ?? 16, 4, 96));
+  if (nav.placement === 'side') {
+    const contentLeft = measured ? g.left : sideWidth + 40;
+    sideWidth = Math.round(clamp(Math.max(sideWidth + 16, contentLeft - 8), 140, 360));
+  }
+
+  // ----- fonts
+  const [fBody, fHead, fNav, fTitle, fIntro] = await Promise.all([
+    resolveFont(bodyStack, weight, fontsDir, traits), resolveFont(hStack, hWeight, fontsDir, traits), resolveFont(navStack, navWeight, fontsDir, traits),
+    resolveFont(titleStack, titleWeight, fontsDir, traits), resolveFont(introStack, introWeight, fontsDir, traits),
+  ]);
+  const fonts = { body: fBody, heading: fHead, nav: fNav, title: fTitle, intro: fIntro };
+  const faces = [...new Set(Object.values(fonts).map((f) => f.faces).filter(Boolean).flatMap((f) => f.split('\n')))].join('\n');
+  const em = (v, size) => (v ? `${round(v / size, 3)}em` : '0');
+
+  const tokens = {
+    '--bg': bg, '--fg': fg, '--muted': muted,
+    '--font-body': fBody.css, '--font-size': `${round(clamp(fontSize, 11, 22))}px`, '--font-weight': weight,
+    '--line-height': lineHeight, '--letter-spacing': em(ls, fontSize),
+    '--font-heading': fHead.css, '--heading-size': `${round(hSize)}px`, '--heading-weight': hWeight, '--heading-line': hLine,
+    '--heading-transform': hTransform, '--heading-spacing': em(hSpacing, hSize), '--heading-align': hAlign,
+    '--heading-color': hColor && Math.abs(lum(hColor) - bgLum) >= 45 ? hColor : fg,
+    '--font-nav': fNav.css, '--nav-size': `${round(clamp(navSize, 10, 24))}px`, '--nav-weight': navWeight, '--nav-transform': navTransform, '--nav-spacing': em(navSpacing, navSize),
+    '--font-title': fTitle.css, '--title-size': `${round(titleSize)}px`, '--title-weight': titleWeight, '--title-transform': titleTransform, '--title-spacing': em(titleSpacing, titleSize), '--title-line': titleLine,
+    '--font-intro': fIntro.css, '--intro-size': `${round(introSize)}px`, '--intro-weight': introWeight, '--intro-line': introLine,
+    '--pad': `${pad}px`, '--gutter': `${pad}px`, '--gap': `${g.gap}px`, '--cols': g.cols, '--cell-ratio': g.ratio,
+    '--side-width': `${sideWidth || 220}px`, '--logo-width': logo ? `${logo.width}px` : 'auto',
+    '--work-cols': wk.cols, '--work-width': `${Math.round(wk.width * 100)}%`, '--work-gap': `${wk.gap}px`, '--text-width': `${wk.textWidth}px`,
+    '--cover-fit': g.fit || 'cover', '--cover-pad': g.coverPad || (g.fit ? '8%' : '0px'), '--rule': 'transparent',
+  };
+  // A menu that names the works themselves (common with a sidebar and a small body of work).
+  const shownIds = new Set(shown.map((w) => w.id));
+  const namedInMenu = new Set(navNodes.map((n) => idOf(n.href)).filter((id) => shownIds.has(id))).size;
+  nav.listWorks = nav.placement === 'side' && shown.length <= 16 && (namedInMenu >= 2 || [...navIds].filter((id) => shownIds.has(id)).length >= Math.min(3, shown.length));
+  const design = {
+    nav, logo,
+    grid: { kind: g.kind, caption: g.caption },
+    work: { text: wk.text, align: wk.align },
+    intro: introSize >= fontSize * 1.6 ? 'statement' : 'plain',
+    ...(onePage ? { home: 'gallery' } : {}),
+  };
+  const css = [
+    `/* Measured from ${origin} by importer/src/theme.mjs. */`,
+    faces,
+    ':root {', ...Object.entries(tokens).map(([k, v]) => `  ${k}: ${v};`), '}', '',
+  ].filter((l) => l !== '').join('\n') + '\n';
+  await mkdir(path.join(run, 'site', 'src', 'styles'), { recursive: true });
+  await writeFile(path.join(run, 'site', 'src', 'styles', 'tokens.css'), css);
+  await writeFile(path.join(run, 'site', 'src', 'design.json'), JSON.stringify(design, null, 2) + '\n');
+  const report = {
+    tokens, design,
+    font: { original: fBody.original, used: fBody.name, substituted: fBody.substituted },
+    fonts: Object.fromEntries(Object.entries(fonts).map(([k, f]) => [k, { original: f.original, used: f.name, substituted: f.substituted }])),
+    basis: { samplePages: samples.map((s) => s.work.id), bodyTextNodes: body.length, navLinks: navNodes.map((n) => n.text.trim()), gridCells: g.basis, workPagesMeasured: wk.basis, sideWidth },
+  };
+  await writeFile(path.join(run, 'extract', 'theme.json'), JSON.stringify(report, null, 2));
+  return report;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  if (!process.argv[2]) { console.error('usage: node src/theme.mjs runs/<host>'); process.exit(1); }
+  const r = await buildTheme(path.resolve(process.argv[2]));
+  const d = r.design, t = r.tokens;
+  console.log(`menu ${d.nav.placement}/${d.nav.align}/${d.nav.style} [${r.basis.navLinks.slice(0, 6).join('|')}] · ${d.logo ? `logo ${d.logo.width}x${d.logo.height}` : `title ${t['--title-size']} ${r.fonts.title.used}`} · grid ${t['--cols']} ${d.grid.kind} gap ${t['--gap']} ratio ${t['--cell-ratio']} cap ${d.grid.caption} (${r.basis.gridCells} cells) · work ${t['--work-cols']} col ${t['--work-width']} text ${d.work.text} ${d.work.align} (${r.basis.workPagesMeasured}p) · body ${t['--font-size']} ${r.font.used}${r.font.substituted ? `←${r.font.original}` : ''} · h ${t['--heading-size']} ${r.fonts.heading.used} · intro ${d.intro} ${t['--intro-size']} · pad ${t['--pad']} side ${r.basis.sideWidth} · ${t['--bg']}/${t['--fg']}`);
+}

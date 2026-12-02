@@ -1,0 +1,11 @@
+[
+  { "name": "cargo-mm", "url": "https://monicamueller.ch", "platform": "Cargo 3" },
+  { "name": "cargo-essi", "url": "https://essillustration.com", "platform": "Cargo 2" },
+  { "name": "cargo-soros", "url": "https://elizasoros.com", "platform": "Cargo 3" },
+  { "name": "sqsp-mindy", "url": "https://mindynguyen.me", "platform": "Squarespace" },
+  { "name": "sqsp-sks", "url": "https://samanthakeelysmith.com", "platform": "Squarespace" },
+  { "name": "wix-xiao", "url": "https://www.jenniferxiao.com", "platform": "Wix" },
+  { "name": "format-seif", "url": "https://www.seifkousmate.com", "platform": "Format" },
+  { "name": "webflow-fisher", "url": "https://alexfisherdesign.ca", "platform": "Webflow" },
+  { "name": "adobe-hoffmann", "url": "https://susannhoffmann.com", "platform": "Adobe Portfolio" }
+]

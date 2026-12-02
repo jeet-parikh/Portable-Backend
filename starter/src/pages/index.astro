@@ -1,0 +1,59 @@
+---
+import Base from '../layouts/Base.astro';
+import MediaItem from '../components/MediaItem.astro';
+import { works, site, sectionTitle } from '../lib/content';
+import { design } from '../lib/design';
+const chips = design.nav.style === 'chips';
+const sizes = '(max-width: 700px) 100vw, 50vw';
+// One-page portfolios: the first work is laid out here in full, the rest follow as cells.
+const lead = design.home === 'gallery' ? works[0] : undefined;
+const cells = lead ? works.slice(1) : works;
+---
+<Base home>
+  {site.intro && !chips && <p class="intro" data-portable="site.intro">{site.intro}</p>}
+  {lead && lead.text?.length > 0 && <div class="lead-text" data-portable={`work:${lead.id}.text`}>{lead.text.map((t) => <p>{t}</p>)}</div>}
+  <div class="grid" data-portable={lead ? `work:${lead.id}` : undefined}>
+    {lead?.media.map((m, i) => (
+      <figure class="cell lead-cell">
+        <div class="cover"><MediaItem media={m} sizes={sizes} eager={i < 6} /></div>
+        {m.caption && <figcaption class="cap">{m.caption}</figcaption>}
+      </figure>
+    ))}
+    {cells.map((w, i) => (
+      <a class="cell" href={`/${w.id}/`} data-section={w.section ?? ''} data-portable={`work:${w.id}`}>
+        <div class="cover">
+          {w.cover && <MediaItem media={w.cover} sizes={sizes} eager={i < 6} />}
+        </div>
+        <div class="cap">
+          <span class="cap-title">{w.title}</span>
+          <span class="meta">
+            {w.year && <span>{w.year}</span>}
+            <span class="section">{[sectionTitle(w.section), ...(w.tags ?? [])].filter(Boolean).join(' ')}</span>
+          </span>
+        </div>
+      </a>
+    ))}
+  </div>
+</Base>
+
+<script>
+  // Section filter: the menu's section links show only that section's cells.
+  const bar = document.querySelector<HTMLElement>('[data-filter]');
+  const apply = () => {
+    const want = decodeURIComponent(location.hash.slice(1));
+    const known = !!want && !!bar?.querySelector(`[data-section="${CSS.escape(want)}"]`);
+    for (const a of bar?.querySelectorAll<HTMLElement>('[data-section]') ?? []) {
+      if ((a.dataset.section ?? '') === (known ? want : '')) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current');
+    }
+    for (const cell of document.querySelectorAll<HTMLElement>('.cell')) cell.hidden = known && cell.dataset.section !== want;
+  };
+  bar?.addEventListener('click', (e) => {
+    const a = (e.target as HTMLElement).closest<HTMLAnchorElement>('[data-section]');
+    if (!a) return;
+    e.preventDefault();
+    history.replaceState(null, '', a.dataset.section ? `#${a.dataset.section}` : location.pathname);
+    apply();
+  });
+  addEventListener('hashchange', apply);
+  apply();
+</script>

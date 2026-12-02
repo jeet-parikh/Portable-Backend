@@ -1,0 +1,9 @@
+node_modules/
+runs/
+.DS_Store
+dist/
+.astro/
+.env*
+.vercel/
+importer-snap/
+*.log

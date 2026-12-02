@@ -1,0 +1,18 @@
+{
+  "name": "portable-importer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "import": "node src/import.mjs",
+    "crawl": "node src/crawl.mjs",
+    "extract": "node src/extract.mjs",
+    "rebuild": "node src/rebuild.mjs",
+    "compare": "node src/compare.mjs",
+    "theme": "node src/theme.mjs",
+    "deploy": "node src/deploy.mjs"
+  },
+  "dependencies": {
+    "playwright": "^1.65.2",
+    "sharp": "^0.35.6"
+  }
+}

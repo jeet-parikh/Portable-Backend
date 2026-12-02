@@ -1,0 +1,73 @@
+---
+import Base from '../layouts/Base.astro';
+import MediaItem from '../components/MediaItem.astro';
+import { works, pages, sectionTitle, type Work, type Page } from '../lib/content';
+import { design } from '../lib/design';
+
+export function getStaticPaths() {
+  const taken = new Set(pages.map((p) => p.id));
+  return [
+    ...pages.map((page) => ({ params: { slug: page.id }, props: { page } })),
+    ...works.filter((w) => !taken.has(w.id)).map((work) => ({ params: { slug: work.id }, props: { work } })),
+  ];
+}
+interface Props { work?: Work; page?: Page }
+const { work, page } = Astro.props;
+const at = work ? works.findIndex((w) => w.id === work.id) : -1;
+const prev = at > 0 ? works[at - 1] : null;
+const next = at >= 0 && at < works.length - 1 ? works[at + 1] : null;
+const meta = work ? [work.year, [sectionTitle(work.section), ...(work.tags ?? [])].filter(Boolean).join(' ')].filter(Boolean).join(' — ') : '';
+const hasText = work ? (work.text?.length ?? 0) > 0 || (work.details?.length ?? 0) > 0 : false;
+---
+{work && (
+  <Base title={work.title} description={work.text?.[0]}>
+    <article class="work" data-text={design.work.text} data-align={design.work.align} data-count={Math.min(work.media.length, 4)} data-portable={`work:${work.id}`}>
+      <div class="work-words">
+        <h1 data-portable={`work:${work.id}.title`}>{work.title}</h1>
+        {meta && <p class="muted">{meta}</p>}
+        {hasText && (
+          <div class="work-text">
+            {work.text?.map((t) => <p>{t}</p>)}
+            {work.details && work.details.length > 0 && (
+              <dl>{work.details.map((d) => (<><dt>{d.label}</dt><dd>{d.value}</dd></>))}</dl>
+            )}
+          </div>
+        )}
+      </div>
+      <div class="work-media">
+        {work.media.map((m, i) => (
+          <figure>
+            <MediaItem media={m} sizes="(max-width: 700px) 100vw, 70vw" eager={i < 2} />
+            {m.caption && <figcaption>{m.caption}</figcaption>}
+          </figure>
+        ))}
+      </div>
+      <nav class="work-nav">
+        <span>{prev && <a href={`/${prev.id}/`} rel="prev">← {prev.title}</a>}</span>
+        <span>{next && <a href={`/${next.id}/`} rel="next">{next.title} →</a>}</span>
+      </nav>
+    </article>
+  </Base>
+)}
+{page && (
+  <Base title={page.title}>
+    <article class="page" data-portable={`page:${page.id}`}>
+      <h1>{page.title}</h1>
+      {page.blocks.map((b) => (
+        <>
+          {b.type === 'heading' && <h2>{b.text}</h2>}
+          {b.type === 'text' && <p>{b.text}</p>}
+          {(b.type === 'list' || b.type === 'links') && (
+            <section>
+              {b.title && <h2>{b.title}</h2>}
+              <ul>{b.items?.map((it) => (
+                <li>{it.href ? <a href={it.href}>{it.text}</a> : it.text}{it.note && <span class="muted"> {it.note}</span>}</li>
+              ))}</ul>
+            </section>
+          )}
+          {b.type === 'image' && b.media && <MediaItem media={b.media} />}
+        </>
+      ))}
+    </article>
+  </Base>
+)}
