@@ -32,7 +32,7 @@ const remoteMedia = process.argv.includes('--media') && process.argv[process.arg
 const WIDTHS = [640, 1400];
 
 const readJson = async (f) => JSON.parse(await readFile(f, 'utf8'));
-import { readDom, slugify, idForUrl, idForHref, imageKey, siteName } from './dom.mjs';
+import { readDom, slugify, idForUrl, idForHref, imageKey, siteName, galleryKind, isControl } from './dom.mjs';
 export { slugify };
 const exists = (f) => access(f).then(() => true, () => false);
 const sha = (s) => createHash('sha1').update(s).digest('hex').slice(0, 12);
@@ -40,7 +40,7 @@ const sha = (s) => createHash('sha1').update(s).digest('hex').slice(0, 12);
 // URL for a given width, where the host resizes on request.
 function sizedUrl(src, width) {
   const cargo = src.match(/^(https:\/\/freight\.cargo\.site)\/(?:[a-z]\/[^/]+\/)+(i\/.+)$/);
-  if (cargo) return `${cargo[1]}/w/${width}/q/90/${cargo[2]}`;
+  if (cargo) return `${cargo[1]}/w/${width}/q/${width >= 2000 ? 90 : 80}/${cargo[2]}`;
   if (/images\.squarespace-cdn\.com/.test(src)) return src.split('?')[0] + `?format=${width >= 2000 ? 2500 : 1500}w`;
   return src;
 }
@@ -51,19 +51,93 @@ function pageContent(dom) {
   // start on the same line stay left-to-right), then left to right.
   const row = (n) => Math.round(n.rect.y / 8);
   const byPos = (a, b) => row(a) - row(b) || a.rect.x - b.rect.x || a.rect.y - b.rect.y;
-  const texts = inPanel.filter((n) => n.text && !n.hidden && !/^(close|×|x)$/i.test(n.text.trim())).sort(byPos);
+  const gallery = galleryKind(dom, inPanel);
+  let captionAlign = null;
+  let texts = inPanel.filter((n) => n.text && !n.hidden && !isControl(n.text)).sort(byPos);
   const seen = new Set();
   const media = [];
-  for (const n of inPanel.filter((n) => ['img', 'video', 'iframe'].includes(n.tag) && n.src && !n.src.startsWith('data:') && n.rect.w >= 40).sort(byPos)) {
+  // A slideshow keeps its pictures in one place, so position says nothing about their order; the document does.
+  const mediaNodes = inPanel.filter((n) => ['img', 'video', 'iframe'].includes(n.tag) && n.src && !n.src.startsWith('data:') && n.rect.w >= 40);
+  if (gallery !== 'slideshow') mediaNodes.sort(byPos);
+  for (const n of mediaNodes) {
     const kind = n.tag === 'img' ? 'image' : n.tag === 'video' ? 'video' : 'embed';
     const key = kind === 'image' ? imageKey(n.src) : n.src;
     if (seen.has(key)) continue;
     seen.add(key);
     media.push(kind === 'image'
-      ? { kind, key, src: n.src, ...(n.natural?.w > 2 && n.natural?.h > 2 ? { width: n.natural.w, height: n.natural.h } : { width: Math.round(n.rect.w) || null, height: Math.round(n.rect.h) || null }), alt: n.alt || '' }
+      ? { kind, key, src: n.src, ...(n.natural?.w > 2 && n.natural?.h > 2 ? { width: n.natural.w, height: n.natural.h } : { width: Math.round(n.rect.w) || null, height: Math.round(n.rect.h) || null }), alt: (n.alt || '').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim() }
       : { kind, key, src: n.src, width: Math.round(n.rect.w), height: Math.round(n.rect.h), poster: n.poster || null });
   }
-  return { texts, media };
+  // Slideshows show one caption at a time and keep the rest in the page,
+  // switched off. Each picture's alt text opens with its caption's first
+  // line, which is how the two are matched.
+  if (gallery === 'slideshow') {
+    const norm = (s) => (s || '').replace(/&amp;/g, '&').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+    const cands = inPanel.filter((n) => n.text && !isControl(n.text) && n.text.trim().length >= 2 && !(n.href && !/^https?:|^mailto:/.test(n.href)));
+    const alts = media.map((m) => (m.kind === 'image' ? norm(m.alt) : ''));
+    const opens = (t) => { const k = norm(t.text); return k.length >= 3 && alts.some((a) => a && a.startsWith(k)); };
+    const used = new Set();
+    media.forEach((m, i) => {
+      if (!alts[i]) return;
+      const j = cands.findIndex((t, k) => !used.has(k) && norm(t.text).length >= 3 && alts[i].startsWith(norm(t.text)));
+      if (j < 0) return;
+      const lines = [cands[j].text.trim()];
+      used.add(j);
+      for (let k = j + 1; k < cands.length && k <= j + 3; k++) {
+        const t = cands[k];
+        if (used.has(k) || opens(t) || !!t.hidden !== !!cands[j].hidden || Math.abs(t.rect.x - cands[j].rect.x) > 40 || t.rect.y < cands[j].rect.y) break;
+        lines.push(t.text.trim());
+        used.add(k);
+      }
+      m.caption = lines.join('\n');
+    });
+    const taken = new Set([...used].map((k) => cands[k]));
+    texts = texts.filter((t) => !taken.has(t));
+  }
+  // Stacks and rows: words set directly under a picture are that picture's
+  // caption (title, medium, size), when at least two pictures have them.
+  if (gallery !== 'slideshow') {
+    const pics = mediaNodes.filter((n) => n.tag === 'img' && !n.hidden && n.rect.w >= 160 && n.rect.h >= 100).sort(byPos);
+    const free = texts.filter((t) => !(t.href && !/^https?:|^mailto:/.test(t.href)) && t.text.trim().length <= 700);
+    const used = new Set();
+    const found = [];
+    for (const p of pics) {
+      const bottom = p.rect.y + p.rect.h, l = p.rect.x - 24, r = p.rect.x + p.rect.w + 24;
+      const under = (t) => { const c = t.rect.x + t.rect.w / 2; return c >= l && c <= r; };
+      // The next picture below in the same column ends this one's caption.
+      const nextTop = Math.min(...pics.filter((q) => q !== p && q.rect.y >= bottom - 4 && q.rect.x < r && q.rect.x + q.rect.w > l).map((q) => q.rect.y), Infinity);
+      const lines = [];
+      let y = bottom;
+      for (const t of free.filter((t) => !used.has(t) && under(t) && t.rect.y >= bottom - 6 && t.rect.y < nextTop - 2).sort((a, b) => a.rect.y - b.rect.y)) {
+        if (t.rect.y > y + (lines.length ? 28 : 70) || lines.length >= 6) break;
+        lines.push(t);
+        y = t.rect.y + t.rect.h;
+      }
+      if (lines.length && lines.reduce((n, t) => n + t.text.length, 0) <= 900) found.push({ p, lines });
+    }
+    if (found.length >= 2 && found.length >= pics.length * 0.3) {
+      for (const { p, lines } of found) {
+        const m = media.find((x) => x.key === imageKey(p.src));
+        if (!m || m.caption) continue;
+        m.caption = lines.map((t) => t.text.trim()).join('\n');
+        for (const t of lines) used.add(t);
+      }
+      // Where pictures carry captions, the other short texts among them stay with the picture they follow.
+      const firstY = Math.min(...pics.map((p) => p.rect.y));
+      for (const t of free.filter((t) => !used.has(t) && !t.hidden && t.rect.y > firstY).sort(byPos)) {
+        const c = t.rect.x + t.rect.w / 2;
+        const above = pics.filter((p) => p.rect.y + p.rect.h <= t.rect.y + 6 && c >= p.rect.x - 80 && c <= p.rect.x + p.rect.w + 80).sort((a, b) => (b.rect.y + b.rect.h) - (a.rect.y + a.rect.h))[0];
+        const m = above && media.find((x) => x.key === imageKey(above.src));
+        if (!m || (m.caption || '').length + t.text.length > 1500) continue;
+        m.caption = [m.caption, t.text.trim()].filter(Boolean).join('\n\n');
+        used.add(t);
+      }
+      const aligns = [...used].map((t) => t.style?.textAlign).filter(Boolean);
+      captionAlign = aligns.filter((a) => a === 'center').length > aligns.length / 2 ? 'center' : 'left';
+      texts = texts.filter((t) => !used.has(t));
+    }
+  }
+  return { texts, media, gallery, captionAlign };
 }
 
 // ---------- draft (no model) ----------
@@ -216,12 +290,15 @@ function draftContent(homeDom, origin, pages) {
   // Per work: everything on its page except the title line is description.
   const detail = {};
   const titleOf = new Map(works.map((w) => [w.id, w.title]));
+  const pageIds = new Set(pages.map((p) => p.id));
   for (const p of pages) {
     const title = titleOf.get(p.id) || p.heading || (p.title || '').split(/\s[–—|-]\s/)[0].trim() || p.id;
     let year = '';
     const text = [];
     for (const t of p.texts) {
       const lines = t.text.split('\n');
+      // A short link to another page of the site is a menu entry, not this work's words.
+      if (t.href && lines.length === 1 && t.text.length <= 90) { const to = idForHref(t.href, origin); if (to && to !== p.id && pageIds.has(to)) continue; }
       // A short block that opens with the title is the title line (often with year and category).
       if (lines[0].trim().toLowerCase() === title.toLowerCase() && lines.length <= 3 && t.text.length < 140) {
         year ||= lines.slice(1).join(' ').match(/\b(19|20)\d{2}\b/)?.[0] || '';
@@ -249,6 +326,8 @@ async function prepare() {
   const homeTexts = new Set(homeDom.nodes.filter((n) => n.text).map((n) => n.text));
   const homeHrefs = new Set(homeDom.nodes.filter((n) => n.href).map((n) => n.href));
   const homeIds = new Set([...homeHrefs].map((h) => idForHref(h, site.origin)).filter(Boolean));
+  // (A page with pictures of its own is a page, whether or not the home page links to it in plain sight.)
+  const homePics = new Set(pageContent(homeDom).media.map((m) => m.key));
   for (const p of site.pages) {
     if (p === home || p.desktop?.error) continue;
     // Listing, search and shop plumbing is not content.
@@ -262,7 +341,7 @@ async function prepare() {
     // (A page that links to several pages the home page does not link to is a works index; keep it.)
     const newLinks = new Set(dom.nodes.filter((n) => n.href && !homeHrefs.has(n.href) && idForHref(n.href, site.origin)).map((n) => n.href));
     // (So is a page with pictures that the home page links to, however few words it has.)
-    const hasOwn = c.media.length > 0 && homeIds.has(idForUrl(p.url));
+    const hasOwn = c.media.length > 0 && (homeIds.has(idForUrl(p.url)) || c.media.some((m) => !homePics.has(m.key) && (m.kind !== 'image' || (m.width || 200) >= 200)));
     if (!dom.overlay && !hasOwn && newLinks.size < 3 && chars(own) < Math.max(20, chars(c.texts) * 0.05)) { notPages.push(p.url); continue; }
     // Largest text the page does not share with the home page: usually its title.
     const px = (n) => parseFloat(n.style?.fontSize) || 0;
@@ -270,7 +349,7 @@ async function prepare() {
       .sort((a, b) => px(b) - px(a) || a.rect.y - b.rect.y)[0];
     // Every internal link on the page (hidden hover captions and linked images included), in page order.
     const links = dom.nodes.filter((n) => n.href && !n.inOverlay).map((n) => ({ href: n.href, text: n.text && n.text.length <= 80 ? n.text.trim() : '' }));
-    pages.push({ id: idForUrl(p.url), url: p.url, dir: p.dir, title: p.title, heading: heading && px(heading) >= 15 ? heading.text.trim() : '', hasPanel: !!dom.overlay, texts: c.texts.map((t) => ({ text: t.text, href: t.href })), links, media: c.media });
+    pages.push({ id: idForUrl(p.url), url: p.url, dir: p.dir, title: p.title, heading: heading && px(heading) >= 15 ? heading.text.trim() : '', hasPanel: !!dom.overlay, texts: c.texts.map((t) => ({ text: t.text, href: t.href })), links, media: c.media, gallery: c.gallery, captionAlign: c.captionAlign });
   }
 
   const chrome = new Set();
@@ -334,9 +413,20 @@ async function prepare() {
 
   // One-page portfolios: when hardly anything links out to work pages, the
   // home page itself is the work. Keep its pictures as one gallery.
+  // A page that shows the home page's own pictures over again is the home page under another address.
+  const homeKeys = new Set(pageContent(homeDom).media.filter((m) => !chrome.has(m.key)).map((m) => m.key));
+  const sameAsHome = homeKeys.size >= 4 ? pages.filter((p) => p.media.length >= homeKeys.size * 0.8 && p.media.filter((m) => homeKeys.has(m.key)).length >= Math.max(p.media.length, homeKeys.size) * 0.8).map((p) => p.id) : [];
+  for (const id of sameAsHome) pages.splice(pages.findIndex((p) => p.id === id), 1);
   const draft = draftContent(homeDom, site.origin, pages);
+  draft.home.skip.push(...sameAsHome);
+  {
+    const al = [pageContent(homeDom).captionAlign, ...pages.map((p) => p.captionAlign)].filter(Boolean);
+    if (al.length) draft.home.captionAlign = al.filter((x) => x === 'center').length > al.length / 2 ? 'center' : 'left';
+  }
+  // How many of the site's pages the home page links to: whether its menu could be read.
+  draft.home.menuLinks = new Set(homeDom.nodes.filter((n) => n.href && n.text && !n.hidden).map((n) => idForHref(n.href, site.origin)).filter((id) => id && id !== 'home' && pages.some((p) => p.id === id))).size;
   const withMedia = new Set(pages.filter((p) => p.media.length).map((p) => p.id));
-  const homeMedia = pageContent(homeDom).media.filter((m) => !chrome.has(m.key) && (m.kind !== 'image' || (m.width || 200) >= 200));
+  const homeMedia = pageContent(homeDom).media.filter((m) => !chrome.has(m.key) && (m.kind !== 'image' || ((m.width || 200) >= 200 && !/\.svg(\?|$)/i.test(m.src))));
   if (draft.home.works.filter((w) => withMedia.has(w.id)).length < 3 && homeMedia.length >= 6) {
     const id = known.has('work') ? 'selected-work' : 'work';
     pages.push({ id, url: site.origin + '/', dir: home.dir, title: 'Work', heading: 'Work', hasPanel: false, texts: [], links: [], media: homeMedia, synthetic: true });
@@ -346,6 +436,45 @@ async function prepare() {
     draft.works[id] = { id, title: 'Work', year: '', category: '', text: [...new Set(words)].slice(0, 40), details: [] };
     draft.home.site.intro = '';
     draft.home.layout = 'gallery';
+  } else {
+    // A home page that is itself a gallery: pictures of its own, which no
+    // other page shows and which do not link to one. It becomes the first work.
+    const elsewhere = new Set([...Object.values(covers).flat().map((c) => c.key), ...pages.flatMap((p) => p.media.map((m) => m.key))]);
+    const linked = new Set(homeDom.nodes.filter((n) => n.tag === 'img' && n.src && n.href && known.has(idForHref(n.href, site.origin))).map((n) => imageKey(n.src)));
+    const ownMedia = homeMedia.filter((m) => !elsewhere.has(m.key) && !linked.has(m.key));
+    if (ownMedia.length >= (draft.home.works.length ? 6 : 2)) {
+      const id = known.has('home-gallery') ? 'home-work' : 'home-gallery';
+      // Its name is what the menu calls the link back to the home page, when that is not the site's own name.
+      const name = homeDom.nodes.find((n) => n.text && n.href && !n.hidden && idForHref(n.href, site.origin) === 'home' && n.text.trim().length <= 40 && n.text.trim().toLowerCase() !== (draft.home.site.title || '').toLowerCase() && !/^(home|index)$/i.test(n.text.trim()))?.text.trim() || 'Work';
+      pages.push({ id, url: site.origin + '/', dir: home.dir, title: name, heading: name, hasPanel: false, texts: [], links: [], media: ownMedia, gallery: 'stack', synthetic: true });
+      draft.home.works.unshift({ id, title: name, year: '', section: '', tags: [] });
+      draft.works[id] = { id, title: name, year: '', category: '', text: [], details: [] };
+      draft.home.layout = 'gallery';
+    }
+  }
+  // A home page that is one full-screen picture with a way in ("Enter"): a cover.
+  {
+    const vw = homeDom.viewport.w, vh = homeDom.viewport.h;
+    const big = homeDom.nodes.find((n) => n.tag === 'img' && n.src && !n.src.startsWith('data:') && !n.hidden && n.rect.w >= vw * 0.8 && n.rect.h >= vh * 0.7 && n.rect.y < vh * 0.3);
+    const said = homeDom.nodes.filter((n) => n.text && !n.hidden);
+    // With a menu on the page it is a hero picture under the menu, not a cover to click through.
+    const menu = draft.home.menuLinks >= 1;
+    const hero = menu && !big && draft.home.layout !== 'gallery' && homeDom.scrollHeight <= vh * 1.4
+      ? homeDom.nodes.filter((n) => n.tag === 'img' && n.src && !n.src.startsWith('data:') && !n.hidden && !chrome.has(imageKey(n.src)) && n.rect.w >= vw * 0.25 && n.rect.h >= vh * 0.3) : [];
+    const one = big || (hero.length === 1 ? hero[0] : null);
+    if (one && menu && homeDom.scrollHeight <= vh * 1.4 && draft.home.layout !== 'gallery') {
+      draft.home.layout = 'hero';
+      draft.home.site.cover = { kind: 'image', key: imageKey(one.src), src: one.src, width: one.natural?.w > 2 ? one.natural.w : Math.round(one.rect.w), height: one.natural?.h > 2 ? one.natural.h : Math.round(one.rect.h), alt: one.alt || '' };
+      draft.home.heroWidth = Math.round((one.rect.w / vw) * 1000) / 1000;
+      // Words set right under the picture are its caption.
+      const cap = said.filter((n) => !n.href && n.rect.y >= one.rect.y + one.rect.h - 4 && n.rect.y <= one.rect.y + one.rect.h + 80 && n.rect.x + n.rect.w / 2 >= one.rect.x - 40 && n.rect.x + n.rect.w / 2 <= one.rect.x + one.rect.w + 40 && n.text.length <= 400).sort((a, b) => a.rect.y - b.rect.y).slice(0, 4);
+      if (cap.length) draft.home.site.cover.caption = cap.map((n) => n.text.trim()).join('\n');
+    } else if (big && !menu && homeDom.scrollHeight <= vh * 1.15 && said.length <= 8 && draft.home.layout !== 'gallery') {
+      const enter = said.find((n) => n.href && known.has(idForHref(n.href, site.origin)) && n.text.trim().length <= 16);
+      draft.home.layout = 'cover';
+      draft.home.site.cover = { kind: 'image', key: imageKey(big.src), src: big.src, width: big.natural?.w > 2 ? big.natural.w : Math.round(big.rect.w), height: big.natural?.h > 2 ? big.natural.h : Math.round(big.rect.h), alt: big.alt || '' };
+      draft.home.site.enter = enter ? { label: enter.text.trim(), href: `/${idForHref(enter.href, site.origin)}/` } : null;
+    }
   }
   await writeFile(path.join(extractDir, 'pages.json'), JSON.stringify({ origin: site.origin, home: home.dir, pages, covers, chrome: [...chrome], notPages }, null, 1));
 
@@ -470,11 +599,12 @@ async function assemble() {
 
   const jobs = [];
   const mediaFor = (workId, m, name) => {
+    const cap = m.caption ? { caption: m.caption } : {};
     if (m.kind === 'embed') return { type: 'embed', src: m.src, width: m.width, height: m.height };
     if (remoteMedia) {
       if (m.kind === 'video') return { type: 'video', src: m.src, width: m.width, height: m.height };
       const small = sizedUrl(m.src, 640), large = sizedUrl(m.src, 1400);
-      return { type: 'image', src: large, ...(small !== large ? { srcset: `${small} 640w, ${large} 1400w` } : {}), width: m.width, height: m.height, alt: m.alt };
+      return { type: 'image', src: large, ...(small !== large ? { srcset: `${small} 640w, ${large} 1400w` } : {}), width: m.width, height: m.height, alt: m.alt, ...cap };
     }
     if (m.kind === 'video') {
       const entry = { type: 'video', src: m.src, width: m.width, height: m.height };
@@ -491,7 +621,7 @@ async function assemble() {
       });
       return entry;
     }
-    const entry = { type: 'image', src: '', srcset: '', width: m.width, height: m.height, alt: m.alt };
+    const entry = { type: 'image', src: '', srcset: '', width: m.width, height: m.height, alt: m.alt, ...cap };
     jobs.push(async () => {
       const master = await fetchMaster(m.src, cacheDir);
       if (!master) { entry.missing = true; return; }
@@ -544,7 +674,9 @@ async function assemble() {
   // If the index accounts for only a sliver of the pages that hold pictures,
   // the site's navigation was not readable; show everything rather than an empty site.
   const shown = works.filter((w) => w.visible && w.media.length).length;
-  if (unlisted.length >= 5 && shown < 0.2 * works.filter((w) => w.media.length).length) for (const w of works) if (w.media.length) w.visible = true;
+  // Never an empty site: with nothing on show, everything that holds pictures is shown.
+  if (shown === 0 && !home.site.cover) for (const w of works) if (w.media.length) w.visible = true;
+  if (unlisted.length >= 5 && (home.menuLinks ?? 0) < 2 && shown < 0.2 * works.filter((w) => w.media.length).length) for (const w of works) if (w.media.length) w.visible = true;
 
   let done = 0;
   const queue = [...jobs];
@@ -554,7 +686,8 @@ async function assemble() {
   const missing = works.flatMap((w) => [...w.covers, ...w.media]).filter((m) => m?.missing).length;
 
   const content = {
-    site: { title: home.site.title, ownerName: home.site.ownerName, favicon: home.site.favicon || undefined, description: '', lang: home.site.lang || 'en', intro: home.site.intro, email: home.site.email, links: home.site.links, footer: home.site.footer },
+    site: { title: home.site.title, ownerName: home.site.ownerName, favicon: home.site.favicon || undefined, description: '', lang: home.site.lang || 'en', intro: home.site.intro, email: home.site.email, links: home.site.links, footer: home.site.footer,
+      ...(home.site.cover ? { cover: mediaFor('site', home.site.cover, 'cover'), enter: home.site.enter || undefined } : {}) },
     sections: home.sections, works, pages: home.pages,
   };
   // Stale local copies would otherwise linger when switching media modes.

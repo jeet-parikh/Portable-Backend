@@ -1,0 +1,23 @@
+---
+// The index of works: one cell per work, linking to its page.
+import MediaItem from './MediaItem.astro';
+import { sectionTitle, type Work } from '../lib/content';
+import { design } from '../lib/design';
+interface Props { works: Work[]; current?: string }
+const { works, current } = Astro.props;
+const sizes = design.grid.sizes ?? '(max-width: 700px) 100vw, 50vw';
+---
+{works.map((w, i) => (
+  <a class="cell" href={`/${w.id}/`} data-section={w.section ?? ''} data-portable={`work:${w.id}`} aria-current={w.id === current ? 'page' : undefined}>
+    <div class="cover">
+      {w.cover && <MediaItem media={w.cover} sizes={sizes} eager={i < 6 && !current} />}
+    </div>
+    <div class="cap">
+      <span class="cap-title">{w.title}</span>
+      <span class="meta">
+        {w.year && <span>{w.year}</span>}
+        <span class="section">{[sectionTitle(w.section), ...(w.tags ?? [])].filter(Boolean).join(' ')}</span>
+      </span>
+    </div>
+  </a>
+))}

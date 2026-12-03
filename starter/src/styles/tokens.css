@@ -25,6 +25,8 @@
   --nav-weight: 400;
   --nav-transform: none;
   --nav-spacing: 0;
+  --nav-style: normal;
+  --nav-color: var(--fg);
 
   --font-title: var(--font-body);
   --title-size: 15px;
@@ -32,6 +34,7 @@
   --title-transform: none;
   --title-spacing: 0;
   --title-line: 1.2;
+  --title-color: var(--fg);
 
   --font-intro: var(--font-body);
   --intro-size: 15px;
@@ -40,6 +43,7 @@
 
   --pad: 24px;
   --gutter: 24px;
+  --main-top: 24px;
   --gap: 16px;
   --cols: 3;
   --cell-ratio: 1;
@@ -50,6 +54,8 @@
   --work-width: 70%;
   --work-gap: 16px;
   --text-width: 640px;
+  --stage-height: 86vh;
+  --hero-width: 100%;
 
   --cover-fit: cover;
   --cover-pad: 0px;

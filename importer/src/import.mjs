@@ -38,7 +38,10 @@ async function step(name, fn) {
   timings.push({ step: name, seconds: Math.round(s * 10) / 10 });
   console.log(`✓ ${name}  ${s.toFixed(1)}s  (total ${((Date.now() - started) / 1000).toFixed(1)}s)`);
 }
-const node = (script, ...args) => execFileSync('node', [path.join(here, script), ...args], { stdio: ['ignore', 'ignore', 'inherit'] });
+const node = (script, ...args) => {
+  try { execFileSync('node', [path.join(here, script), ...args], { stdio: ['ignore', 'ignore', 'inherit'] }); }
+  catch (e) { if (e.status === 2) { console.error('Import stopped: the site could not be read.'); process.exit(2); } throw e; }
+};
 // Dependencies are identical for every site, so they are installed once in
 // the starter and shared, instead of an npm install per import.
 async function linkDeps() {
@@ -52,17 +55,32 @@ console.log(`importing ${url}\n`);
 
 // ---------- phase 1: first preview ----------
 const reuse = process.argv.includes('--reuse') && (await exists(path.join(run, 'crawl', 'site.json')));
-if (!reuse) await step('read every page (content only)', () => node('crawl.mjs', url, '--content-only', '--out', run));
+if (!reuse) {
+  // Nothing from an earlier import of the same site may leak into this one.
+  await rm(path.join(run, 'crawl'), { recursive: true, force: true });
+  await step('read every page (content only)', () => node('crawl.mjs', url, '--content-only', '--out', run));
+}
 // The first preview always starts from a clean copy of the starter.
 await rm(site, { recursive: true, force: true });
 await step('draft content, point media at original host', () => node('extract.mjs', run, '--stage', 'prepare,assemble', '--media', 'remote'));
 let theme;
 await step('measure layout and theme', async () => {
-  const { urls } = await layoutTargets(run);
-  if (!reuse || !(await exists(path.join(run, 'crawl', 'pages', 'home', 'dom-layout.json')))) {
-    try { node('crawl.mjs', url, '--layout', '--only', urls.join(','), '--out', run); } catch {}
-  }
+  // Real pictures are loaded for the home page and a spread of work pages
+  // first. If those show that each work has its own arrangement of rows, the
+  // remaining work pages (up to a limit) are loaded too, so every one is
+  // rebuilt as it was; slideshows and the like need no more than the sample.
+  const all = await layoutTargets(run, Number(flag('--layout-pages', 40)));
+  const sample = await layoutTargets(run, 8);
+  const capture = (urls) => { try { node('crawl.mjs', url, '--layout', '--only', urls.join(','), '--out', run); } catch {} };
+  const fresh = !reuse || !(await exists(path.join(run, 'crawl', 'pages', 'home', 'dom-layout.json')));
+  if (fresh) capture(sample.urls);
   theme = await buildTheme(run);
+  const rest = all.urls.filter((u) => !sample.urls.includes(u));
+  const b = theme.basis;
+  if (fresh && rest.length && theme.design.work.media === 'stack' && b.worksArranged >= Math.max(2, b.workPagesMeasured * 0.5)) {
+    capture(rest);
+    theme = await buildTheme(run);
+  }
 });
 await step('build', async () => { await linkDeps(); build(); });
 const previewSeconds = Math.round((Date.now() - started) / 100) / 10;

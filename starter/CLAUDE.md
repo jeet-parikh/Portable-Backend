@@ -21,6 +21,13 @@ Portable's app.
 - Keep `data-portable` attributes on the elements that render a content field
   (`site.intro`, `work:<id>`, `work:<id>.title`, `page:<id>`). The editor uses
   them to map a click on the page back to the content behind it.
+- Structural choices that are not numbers live in `src/design.json` (typed in
+  `src/lib/design.ts`): menu placement, grid kind, how a work page shows its
+  pictures (`stack`, `slideshow`, `strip`), where its words sit, the home
+  page kind. Numbers live in `src/styles/tokens.css`. Prefer changing these
+  over writing new CSS.
+- A media item may carry `span` (its share of a row) and `row` (starts a
+  row). They are part of the content: the arrangement of one work.
 - URLs: `/` is the index, `/<work.id>/` a work, `/<page.id>/` a page.
 - No new runtime dependencies without a strong reason; no external requests
   at runtime except fonts and embeds the content itself references.

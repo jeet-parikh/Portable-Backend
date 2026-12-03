@@ -12,6 +12,8 @@ export interface Media {
   height?: number;
   alt?: string;
   caption?: string;
+  span?: number;          // share of the row's width this item takes on its work page (0–1)
+  row?: boolean;          // starts a new row on its work page
   poster?: string;        // for video
 }
 
@@ -51,6 +53,9 @@ export interface SiteContent {
     links?: { label: string; href: string }[];
     footer?: string;
     favicon?: string;
+    cover?: Media;                             // full-screen picture for a cover home page
+    enter?: { label: string; href: string };   // the cover's way in
+  menu?: { label: string; href: string | null; section?: string; level?: number; gap?: boolean; tucked?: boolean }[]; // the menu as the original site has it
   };
   sections: Section[];
   works: Work[];

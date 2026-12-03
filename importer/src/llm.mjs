@@ -3,9 +3,11 @@
 // the Claude Agent SDK inside a per-job sandbox.
 import { spawn } from 'node:child_process';
 
-function run(args, { input, cwd, onLine } = {}) {
+function run(args, { input, cwd, onLine, timeoutMs } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn('claude', args, { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    let late = false;
+    const timer = timeoutMs ? setTimeout(() => { late = true; child.kill('SIGTERM'); setTimeout(() => child.kill('SIGKILL'), 3000); }, timeoutMs) : null;
     let out = '';
     let err = '';
     child.stdout.on('data', (d) => {
@@ -14,7 +16,7 @@ function run(args, { input, cwd, onLine } = {}) {
     });
     child.stderr.on('data', (d) => (err += d));
     child.on('error', reject);
-    child.on('close', (code) => (code === 0 ? resolve(out) : reject(new Error(`claude exited ${code}: ${(err || out).slice(0, 500)}`))));
+    child.on('close', (code) => { clearTimeout(timer); if (late) reject(new Error('timed out')); else if (code === 0) resolve(out); else reject(new Error(`claude exited ${code}: ${(err || out).slice(0, 500)}`)); });
     if (input) child.stdin.write(input);
     child.stdin.end();
   });
@@ -33,7 +35,7 @@ export async function extractJson({ prompt, schema, system, model = 'sonnet' }) 
 }
 
 /** A coding agent working inside `cwd` with file and shell tools until it finishes. */
-export async function runAgent({ prompt, cwd, addDirs = [], model = 'opus', maxBudgetUsd = 25, onLine }) {
+export async function runAgent({ prompt, cwd, addDirs = [], model = 'opus', maxBudgetUsd = 25, onLine, timeoutMs }) {
   const args = [
     '-p', '--model', model, '--strict-mcp-config',
     '--permission-mode', 'acceptEdits',
@@ -42,7 +44,7 @@ export async function runAgent({ prompt, cwd, addDirs = [], model = 'opus', maxB
     '--output-format', 'json',
   ];
   for (const d of addDirs) args.push('--add-dir', d);
-  const out = await run(args, { input: prompt, cwd, onLine });
+  const out = await run(args, { input: prompt, cwd, onLine, timeoutMs });
   const res = JSON.parse(out);
   return { ok: !res.is_error, summary: res.result, costUsd: res.total_cost_usd ?? 0, turns: res.num_turns, seconds: Math.round((res.duration_ms ?? 0) / 1000) };
 }

@@ -19,7 +19,7 @@
 import { chromium } from 'playwright';
 import sharp from 'sharp';
 import { createHash } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const VIEWPORTS = {
@@ -169,6 +169,11 @@ function snapshotDom() {
     if (cs.mixBlendMode !== 'normal') b.blend = cs.mixBlendMode;
     return Object.keys(b).length ? b : null;
   };
+  // Folders shut with <details> are opened for the reading, so the links
+  // inside are seen; what was inside is marked as not on show.
+  const shut = [...document.querySelectorAll('details:not([open])')];
+  for (const d of shut) d.open = true;
+  const inShut = (el) => shut.some((d) => d !== el && d.contains(el) && !(el.tagName === 'SUMMARY' && el.parentElement === d) && !el.closest('summary'));
   const consumed = new WeakSet();
   const isInline = (c) => getComputedStyle(c).display === 'inline' && !['IMG', 'VIDEO', 'IFRAME', 'SVG'].includes(c.tagName.toUpperCase()) && [...c.children].every((g) => g.tagName === 'BR' || isInline(g));
   const all = [];
@@ -234,7 +239,7 @@ function snapshotDom() {
     if (inOverlay) node.inOverlay = true;
     const box = boxOf(cs);
     if (box) node.box = box;
-    if (hiddenByAncestor(el, r)) node.hidden = true;
+    if (hiddenByAncestor(el, r) || (shut.length && inShut(el))) node.hidden = true;
     // Nearest link, looking out through shadow roots.
     let a = null;
     for (let n = el; n && !a; n = n.parentNode || n.host) if (n.nodeType === 1 && n.tagName === 'A' && n.hasAttribute('href')) a = n;
@@ -260,10 +265,43 @@ function snapshotDom() {
       node.svg = el.outerHTML.slice(0, 4000);
     }
     if (bgImage) node.backgroundImage = bgImage.slice(0, 500);
+    // Words laid between pictures or other blocks inside one element (a
+    // caption under each picture, all in one text box) are separate pieces of
+    // text, each with its own place on the page.
+    if (ownText && !isMedia) {
+      const segs = [];
+      let cur = null;
+      for (const n of el.childNodes) {
+        const inline = n.nodeType === 3 || n.nodeName === 'BR' || (n.nodeType === 1 && isInline(n));
+        if (!inline) { if (n.nodeType === 1) cur = null; continue; }
+        const t = n.nodeName === 'BR' ? '\n' : n.textContent.replace(/\s+/g, ' ');
+        if (!cur) { if (!t.trim()) continue; segs.push(cur = { text: '', first: n, last: n }); }
+        cur.text += t;
+        if (t.trim()) cur.last = n;
+      }
+      if (segs.length >= 2) {
+        let made = 0;
+        for (const sg of segs) {
+          const range = document.createRange();
+          range.setStartBefore(sg.first); range.setEndAfter(sg.last);
+          const rr = range.getBoundingClientRect();
+          const text = sg.text.replace(/ *\n */g, '\n').replace(/ {2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+          if (!text || rr.width < 1 || rr.height < 1) continue;
+          const { runs: _r, backgroundImage: _b, box: _x, ...base } = node;
+          nodes.push({ ...base, text: text.slice(0, 4000), rect: inOverlay
+            ? { x: round(rr.x - overlayRect.x), y: round(rr.y - overlayRect.y + overlay.scrollTop), w: round(rr.width), h: round(rr.height) }
+            : { x: round(rr.x + scrollX), y: round(rr.y + scrollY), w: round(rr.width), h: round(rr.height) } });
+          made++;
+        }
+        if (made >= 2) { if (bgImage) { delete node.text; delete node.runs; delete node.style; nodes.push(node); } continue; }
+        nodes.length -= made;
+      }
+    }
     nodes.push(node);
     if (nodes.length >= 2500) break;
   }
 
+  for (const d of shut) d.open = false;
   const body = getComputedStyle(document.body);
   const html = getComputedStyle(document.documentElement);
   const bg = [body.backgroundColor, html.backgroundColor].find((c) => c && c !== 'rgba(0, 0, 0, 0)') || 'rgb(255, 255, 255)';
@@ -558,19 +596,35 @@ async function captureView(browser, url, dir, name) {
 // Layout capture: one desktop load with real pictures and fonts, no
 // screenshots. Positions and sizes in it are the ones a visitor sees, which
 // the content-only pass cannot give (its pictures are one-pixel stand-ins).
-async function captureLayout(browser, url, dir) {
+// Each layout worker keeps one browser context for all its pages, so the
+// site's scripts, fonts and repeated pictures (an index under every work) are
+// fetched once per worker. One page at a time per context: pages that share a
+// context share a renderer, and a heavy page would starve the others.
+const layoutContexts = [];
+function layoutContext(browser, slot) {
+  layoutContexts[slot] ||= (async () => {
+    const context = await browser.newContext({ viewport: VIEWPORTS.desktop, deviceScaleFactor: 1, userAgent: UA.desktop });
+    await context.addInitScript(installPageTools);
+    await context.route('**/*', (route) => (route.request().resourceType() === 'media' || NOISE.test(route.request().url()) ? route.abort() : route.continue()));
+    return context;
+  })();
+  return layoutContexts[slot];
+}
+async function captureLayout(browser, url, dir, first = false, slot = 0) {
   const viewport = VIEWPORTS.desktop;
-  const context = await browser.newContext({ viewport, deviceScaleFactor: 1, userAgent: UA.desktop });
-  await context.addInitScript(installPageTools);
-  await context.route('**/*', (route) => (route.request().resourceType() === 'media' || NOISE.test(route.request().url()) ? route.abort() : route.continue()));
+  const context = await layoutContext(browser, slot);
   const page = await context.newPage();
+  const T0 = Date.now(); const mark = (n) => process.env.PT_TIMING && console.log(`    ${slot} ${n} ${Date.now() - T0} ${url.slice(-30)}`);
   try {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
+    mark('goto');
+    await page.waitForLoadState('networkidle', { timeout: first ? 6000 : 3500 }).catch(() => {});
     await page.evaluate(() => document.fonts.ready.then(() => true)).catch(() => {});
     const t0 = Date.now();
     while (Date.now() - t0 < 8000 && (await page.evaluate(() => window.__pt.splash()))) await page.waitForTimeout(250);
+    mark('splash');
     const overlay = await page.evaluate(() => window.__pt.findOverlay());
+    mark('overlay');
     const target = overlay ? 'overlay' : 'window';
     const height = Math.min(overlay ? overlay.scrollHeight : await page.evaluate(() => window.__pt.pageHeight()), 5400);
     const step = overlay ? Math.floor(overlay.h) : viewport.height;
@@ -579,18 +633,20 @@ async function captureLayout(browser, url, dir) {
       await page.waitForTimeout(80);
       await page.evaluate(() => window.__pt.imagesReady(1500));
     }
+    mark('scrolled');
     await page.evaluate((t) => window.__pt.scrollTo(t, 0), target);
     await page.waitForTimeout(500);
     const snap = await page.evaluate(snapshotDom);
+    mark('snap');
     const { links, nodes, boxes, ...meta } = snap;
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, 'dom-layout.json'), JSON.stringify({ url, viewport, ...meta, nodes, boxes }, null, 1));
-    await page.screenshot({ path: path.join(dir, 'fold-layout.jpg'), type: 'jpeg', quality: 70 }).catch(() => {});
+    if (first) await page.screenshot({ path: path.join(dir, 'fold-layout.jpg'), type: 'jpeg', quality: 70 }).catch(() => {});
     return true;
   } catch {
     return false;
   } finally {
-    await context.close();
+    await page.close().catch(() => {});
   }
 }
 
@@ -646,7 +702,7 @@ async function captureContent(browser, url, dir) {
     const overlay = await page.evaluate(() => window.__pt.findOverlay());
     // Pass every lazy image through the viewport once so it is given its real URL.
     const target = overlay ? 'overlay' : 'window';
-    const height = Math.min(overlay ? overlay.scrollHeight : await page.evaluate(() => window.__pt.pageHeight()), MAX_SHOT_HEIGHT);
+    const height = Math.min(overlay ? overlay.scrollHeight : await page.evaluate(() => window.__pt.pageHeight()), 150000); // nothing is screenshotted here, so a very long page is read to its end
     const step = overlay ? Math.floor(overlay.h) : viewport.height;
     for (let y = 0; y < height; y += step) {
       await page.evaluate(([t, yy]) => window.__pt.scrollTo(t, yy), [target, y]);
@@ -676,7 +732,10 @@ async function capturePage(browser, url, mode = 'full') {
   const result = { url, slug, dir: path.join('pages', slug), mode };
   const t0 = Date.now();
   if (mode === 'content') {
-    const c = await captureContent(browser, url, dir);
+    // A host that stalls must not hold the import: one page gets a minute at most.
+    let timer;
+    const c = await Promise.race([captureContent(browser, url, dir), new Promise((r) => { timer = setTimeout(() => r({ links: [], view: { error: 'timed out' } }), 60000); })]);
+    clearTimeout(timer);
     Object.assign(result, { status: c.status, title: c.title, desktop: c.view, ms: Date.now() - t0 });
     return { result, links: c.links };
   }
@@ -737,7 +796,22 @@ async function main() {
   }
   if (queue.length === 1 && !only) {
     // No sitemap: the first page has to finish before there is anything else to fetch.
-    const first = await capturePage(browser, queue[cursor++], modeFor(queue[0]));
+    let first = await capturePage(browser, queue[cursor++], modeFor(queue[0]));
+    // Nothing can be imported without the first page: try once more, then say so.
+    if (first.result.desktop?.error) { console.log(`  first page failed (${first.result.desktop.error}), trying again`); first = await capturePage(browser, queue[0], modeFor(queue[0])); }
+    {
+      // A first page that came back with no words at all was read before it had drawn: read it again.
+      const words = () => readFile(path.join(outRoot, first.result.dir, 'dom-desktop.json'), 'utf8').then((t) => JSON.parse(t).nodes.filter((n) => n.text).length).catch(() => 1);
+      if (contentOnly && (await words()) === 0) { await new Promise((r) => setTimeout(r, 1500)); first = await capturePage(browser, queue[0], modeFor(queue[0])); }
+    }
+    {
+      const said = await readFile(path.join(outRoot, first.result.dir, 'dom-desktop.json'), 'utf8').then((t) => JSON.parse(t).nodes.filter((n) => n.text).map((n) => n.text).join(' ')).catch(() => '');
+      if (said.length < 200 && /this site is private|password protected|enter (the |your )?password|coming soon|under construction|domain (is )?for sale|account (has been )?suspended/i.test(said)) {
+        console.error(`${new URL(queue[0]).host} is not open to visitors (it says: "${said.trim().slice(0, 80)}"). Make the site public, then try again.`);
+        process.exit(2);
+      }
+    }
+    if (first.result.desktop?.error) { console.error(`Could not load ${queue[0]}: ${first.result.desktop.error}. The site may be down or limiting visits; try again in a few minutes.`); process.exit(2); }
     pages.push(first.result);
     enqueue(first.links);
     if (fast) pickSamples();
@@ -776,7 +850,21 @@ if (args.includes('--layout')) {
   // node src/crawl.mjs <url> --layout --only /,/a,/b --out DIR : layout captures only, nothing else touched.
   const t0 = Date.now();
   const browser = await chromium.launch();
-  const done = await Promise.all((only || [normalize(origin + '/')]).map((u) => captureLayout(browser, u, path.join(outRoot, 'pages', slugFor(u)))));
-  await browser.close();
+  // A few pages at a time: each loads its real pictures.
+  const urls = only || [normalize(origin + '/')];
+  const budgetMs = Number(flag('--budget', 45)) * 1000;
+  const done = new Array(urls.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(Number(flag('--concurrency', 8)), urls.length) }, async (_, slot) => {
+    // A time budget for the whole pass: a slow or throttling host yields fewer measured pages, not a long wait.
+    while (next < urls.length && (next === 0 || Date.now() - t0 < budgetMs)) { const i = next++;       // No single page may hold up the import.
+      done[i] = await Promise.race([
+        captureLayout(browser, urls[i], path.join(outRoot, 'pages', slugFor(urls[i])), i < 6, slot), // the first few also keep a picture of the page, for the side-by-side check
+        new Promise((r) => setTimeout(() => { if (process.env.PT_TIMING) console.log('  layout timed out:', urls[i]); r(false); }, 20000)),
+      ]);
+    }
+  }));
+  await Promise.race([browser.close(), new Promise((r) => setTimeout(r, 3000))]);
   console.log(`layout: ${done.filter(Boolean).length}/${done.length} pages in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+  process.exit(0);
 } else main().catch((e) => { console.error(e); process.exit(1); });

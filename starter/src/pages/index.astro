@@ -1,39 +1,53 @@
 ---
 import Base from '../layouts/Base.astro';
 import MediaItem from '../components/MediaItem.astro';
-import { works, site, sectionTitle } from '../lib/content';
+import MediaRows from '../components/MediaRows.astro';
+import WorkGrid from '../components/WorkGrid.astro';
+import { works, site } from '../lib/content';
 import { design } from '../lib/design';
 const chips = design.nav.style === 'chips';
-const sizes = '(max-width: 700px) 100vw, 50vw';
-// One-page portfolios: the first work is laid out here in full, the rest follow as cells.
+const sizes = design.grid.sizes ?? '(max-width: 700px) 100vw, 50vw';
+// Gallery home: the first work is laid out here in full. The rest follow as
+// cells, unless the menu already names every work.
 const lead = design.home === 'gallery' ? works[0] : undefined;
-const cells = lead ? works.slice(1) : works;
+const cells = lead ? (design.nav.listWorks ? [] : works.slice(1)) : works;
+const leadRows = !!lead && lead.media.some((m) => m.span !== undefined);
+// Where a click on one of the lead work's pictures goes: its place in the slideshow, when works are shown that way.
+const slides = design.work.media === 'slideshow';
+const cover = design.home === 'cover' ? site.cover : undefined;
+// Hero: one picture under the menu, and nothing else when the menu already names the works.
+const hero = design.home === 'hero' ? site.cover : undefined;
+const enter = site.enter ?? (works[0] ? { label: 'Enter', href: `/${works[0].id}/` } : undefined);
 ---
-<Base home>
+<Base home bare={!!cover}>
+  {cover && (
+    <a class="splash" href={enter?.href ?? '#works'}>
+      <MediaItem media={cover} sizes="100vw" eager />
+      <span class="splash-title brand">{site.title}</span>
+      {enter && <span class="splash-enter">{enter.label}</span>}
+    </a>
+  )}
+  {hero && <figure class="hero"><MediaItem media={hero} sizes="100vw" eager />{hero.caption && <figcaption>{hero.caption}</figcaption>}</figure>}
   {site.intro && !chips && <p class="intro" data-portable="site.intro">{site.intro}</p>}
   {lead && lead.text?.length > 0 && <div class="lead-text" data-portable={`work:${lead.id}.text`}>{lead.text.map((t) => <p>{t}</p>)}</div>}
-  <div class="grid" data-portable={lead ? `work:${lead.id}` : undefined}>
-    {lead?.media.map((m, i) => (
-      <figure class="cell lead-cell">
-        <div class="cover"><MediaItem media={m} sizes={sizes} eager={i < 6} /></div>
-        {m.caption && <figcaption class="cap">{m.caption}</figcaption>}
-      </figure>
-    ))}
-    {cells.map((w, i) => (
-      <a class="cell" href={`/${w.id}/`} data-section={w.section ?? ''} data-portable={`work:${w.id}`}>
-        <div class="cover">
-          {w.cover && <MediaItem media={w.cover} sizes={sizes} eager={i < 6} />}
-        </div>
-        <div class="cap">
-          <span class="cap-title">{w.title}</span>
-          <span class="meta">
-            {w.year && <span>{w.year}</span>}
-            <span class="section">{[sectionTitle(w.section), ...(w.tags ?? [])].filter(Boolean).join(' ')}</span>
-          </span>
-        </div>
-      </a>
-    ))}
-  </div>
+  {lead && leadRows && (
+    <div class="work-media lead-rows" data-arranged data-portable={`work:${lead.id}`}>
+      <MediaRows media={lead.media} sizes={sizes} eagerCount={6} />
+    </div>
+  )}
+  {(cells.length > 0 || (lead && !leadRows)) && !((cover || hero) && design.nav.listWorks) && (
+    <div class="grid" id="works" data-portable={lead && !leadRows ? `work:${lead.id}` : undefined}>
+      {lead && !leadRows && lead.media.map((m, i) => slides
+        ? <a class="cell lead-cell" href={`/${lead.id}/#${i + 1}`}><div class="cover"><MediaItem media={m} sizes={sizes} eager={i < 6} /></div></a>
+        : (
+          <figure class="cell lead-cell">
+            <div class="cover"><MediaItem media={m} sizes={sizes} eager={i < 6} /></div>
+            {m.caption && <figcaption class="cap">{m.caption}</figcaption>}
+          </figure>
+        ))}
+      <WorkGrid works={cells} />
+    </div>
+  )}
 </Base>
 
 <script>
@@ -46,6 +60,7 @@ const cells = lead ? works.slice(1) : works;
       if ((a.dataset.section ?? '') === (known ? want : '')) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current');
     }
     for (const cell of document.querySelectorAll<HTMLElement>('.cell')) cell.hidden = known && cell.dataset.section !== want;
+    document.dispatchEvent(new Event('portable:filter'));
   };
   bar?.addEventListener('click', (e) => {
     const a = (e.target as HTMLElement).closest<HTMLAnchorElement>('[data-section]');

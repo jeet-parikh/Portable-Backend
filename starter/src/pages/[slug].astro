@@ -1,6 +1,8 @@
 ---
 import Base from '../layouts/Base.astro';
 import MediaItem from '../components/MediaItem.astro';
+import MediaRows from '../components/MediaRows.astro';
+import WorkGrid from '../components/WorkGrid.astro';
 import { works, pages, sectionTitle, type Work, type Page } from '../lib/content';
 import { design } from '../lib/design';
 
@@ -17,14 +19,17 @@ const at = work ? works.findIndex((w) => w.id === work.id) : -1;
 const prev = at > 0 ? works[at - 1] : null;
 const next = at >= 0 && at < works.length - 1 ? works[at + 1] : null;
 const meta = work ? [work.year, [sectionTitle(work.section), ...(work.tags ?? [])].filter(Boolean).join(' ')].filter(Boolean).join(' — ') : '';
+const mode = design.work.media ?? 'stack';
+const rows = !!work && mode === 'stack' && work.media.some((m) => m.span !== undefined);
+const showTitle = design.work.title !== false;
 const hasText = work ? (work.text?.length ?? 0) > 0 || (work.details?.length ?? 0) > 0 : false;
 ---
 {work && (
   <Base title={work.title} description={work.text?.[0]}>
-    <article class="work" data-text={design.work.text} data-align={design.work.align} data-count={Math.min(work.media.length, 4)} data-portable={`work:${work.id}`}>
+    <article class="work" data-text={design.work.text} data-align={design.work.align} data-media={mode} data-count={Math.min(work.media.length, 4)} data-portable={`work:${work.id}`}>
       <div class="work-words">
-        <h1 data-portable={`work:${work.id}.title`}>{work.title}</h1>
-        {meta && <p class="muted">{meta}</p>}
+        <h1 class:list={{ 'sr-only': !showTitle }} data-portable={`work:${work.id}.title`}>{work.title}</h1>
+        {meta && showTitle && <p class="muted">{meta}</p>}
         {hasText && (
           <div class="work-text">
             {work.text?.map((t) => <p>{t}</p>)}
@@ -33,19 +38,35 @@ const hasText = work ? (work.text?.length ?? 0) > 0 || (work.details?.length ?? 
             )}
           </div>
         )}
+        {mode === 'slideshow' && work.media.length > 1 && (
+          <div class="slide-ui" hidden>
+            <div class="slide-caption" aria-live="polite"></div>
+            <div class="slide-ctrl">
+              <button type="button" data-slide="prev">prev</button> / <button type="button" data-slide="next">next</button>
+              <span class="slide-count"></span>
+            </div>
+            <button type="button" data-slide="thumbs">show thumbnails</button>
+          </div>
+        )}
       </div>
-      <div class="work-media">
-        {work.media.map((m, i) => (
-          <figure>
-            <MediaItem media={m} sizes="(max-width: 700px) 100vw, 70vw" eager={i < 2} />
-            {m.caption && <figcaption>{m.caption}</figcaption>}
-          </figure>
-        ))}
+      <div class="work-media" data-arranged={rows ? '' : undefined}>
+        {rows
+          ? <MediaRows media={work.media} />
+          : work.media.map((m, i) => (
+            <figure>
+              <MediaItem media={m} sizes="(max-width: 700px) 100vw, 70vw" eager={i < 2} />
+              {m.caption && <figcaption>{m.caption}</figcaption>}
+            </figure>
+          ))}
       </div>
-      <nav class="work-nav">
-        <span>{prev && <a href={`/${prev.id}/`} rel="prev">← {prev.title}</a>}</span>
-        <span>{next && <a href={`/${next.id}/`} rel="next">{next.title} →</a>}</span>
-      </nav>
+      {design.work.index
+        ? <div class="grid work-index"><WorkGrid works={works} current={work.id} /></div>
+        : (
+          <nav class="work-nav">
+            <span>{prev && <a href={`/${prev.id}/`} rel="prev">← {prev.title}</a>}</span>
+            <span>{next && <a href={`/${next.id}/`} rel="next">{next.title} →</a>}</span>
+          </nav>
+        )}
     </article>
   </Base>
 )}
@@ -71,3 +92,79 @@ const hasText = work ? (work.text?.length ?? 0) > 0 || (work.details?.length ?? 
     </article>
   </Base>
 )}
+
+<script>
+  // Words at the foot of a side menu move under the pictures when the menu
+  // is too long, or the window too short, for both to fit.
+  const sided = document.querySelector<HTMLElement>('.work[data-text="side"]');
+  const menu = document.querySelector<HTMLElement>('header.head');
+  if (sided && menu) {
+    const words = sided.querySelector<HTMLElement>('.work-words');
+    const fit = () => {
+      sided.dataset.text = 'side';
+      if (!words || getComputedStyle(words).position !== 'fixed') return;
+      const foot = Math.max(...[...menu.children].map((c) => c.getBoundingClientRect().bottom));
+      if (words.getBoundingClientRect().top < foot + 12) sided.dataset.text = 'below';
+    };
+    fit();
+    addEventListener('resize', fit);
+    addEventListener('load', fit);
+  }
+
+  // Slideshow: one picture at a time, with its caption, prev/next, the arrow
+  // keys and a thumbnail view. Without scripts the pictures simply stack.
+  const show = document.querySelector<HTMLElement>('.work[data-media="slideshow"]');
+  const ui = show?.querySelector<HTMLElement>('.slide-ui');
+  if (show && ui) {
+    const stage = show.querySelector<HTMLElement>('.work-media')!;
+    const figs = [...stage.querySelectorAll<HTMLElement>('figure')];
+    const caption = ui.querySelector<HTMLElement>('.slide-caption')!;
+    const count = ui.querySelector<HTMLElement>('.slide-count')!;
+    const thumbs = ui.querySelector<HTMLElement>('[data-slide="thumbs"]')!;
+    let at = 0;
+    const load = (f?: HTMLElement) => f?.querySelector('img')?.setAttribute('loading', 'eager');
+    const go = (n: number) => {
+      at = (n + figs.length) % figs.length;
+      figs.forEach((f, i) => f.classList.toggle('is-current', i === at));
+      caption.textContent = figs[at].querySelector('figcaption')?.textContent ?? '';
+      count.textContent = `${at + 1} / ${figs.length}`;
+      load(figs[at]); load(figs[(at + 1) % figs.length]);
+    };
+    const grid = (on: boolean) => {
+      show.classList.toggle('is-thumbs', on);
+      thumbs.textContent = on ? 'hide thumbnails' : 'show thumbnails';
+      if (on) figs.forEach(load);
+    };
+    show.classList.add('is-live');
+    ui.hidden = false;
+    ui.addEventListener('click', (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLElement>('[data-slide]');
+      if (!b) return;
+      if (b.dataset.slide === 'thumbs') grid(!show.classList.contains('is-thumbs'));
+      else { grid(false); go(at + (b.dataset.slide === 'next' ? 1 : -1)); }
+    });
+    stage.addEventListener('click', (e) => {
+      if (show.classList.contains('is-thumbs')) {
+        const f = (e.target as HTMLElement).closest('figure');
+        if (f) { grid(false); go(figs.indexOf(f as HTMLElement)); }
+        return;
+      }
+      const r = stage.getBoundingClientRect();
+      go(at + (e.clientX < r.left + r.width / 2 ? -1 : 1));
+    });
+    addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight') go(at + 1);
+      if (e.key === 'ArrowLeft') go(at - 1);
+      if (e.key === 'Escape') grid(false);
+    });
+    go(Math.max(0, Math.min(figs.length - 1, (parseInt(location.hash.slice(1)) || 1) - 1)));
+  }
+  // Sideways strip: the wheel moves along the row, as on the original.
+  const strip = document.querySelector<HTMLElement>('.work[data-media="strip"] .work-media');
+  strip?.addEventListener('wheel', (e) => {
+    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX) || strip.scrollWidth <= strip.clientWidth) return;
+    const before = strip.scrollLeft;
+    strip.scrollLeft += e.deltaY;
+    if (strip.scrollLeft !== before) e.preventDefault();
+  }, { passive: false });
+</script>

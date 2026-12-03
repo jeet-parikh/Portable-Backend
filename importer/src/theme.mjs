@@ -19,7 +19,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readDom, idForHref, imageKey } from './dom.mjs';
+import { readDom, idForHref, imageKey, galleryKind, isControl } from './dom.mjs';
 
 const readJson = async (f) => JSON.parse(await readFile(f, 'utf8'));
 const median = (a) => (a.length ? [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)] : null);
@@ -134,14 +134,14 @@ function columnsOf(rects, tol = 20) {
 
 // The pages whose true layout the theme is measured from: the home page, the
 // pages that list works, and a spread of work pages.
-export async function layoutTargets(run) {
+export async function layoutTargets(run, max = 4) {
   const { pages } = await readJson(path.join(run, 'extract', 'pages.json'));
   const content = await readJson(path.join(run, 'site', 'content', 'site.json'));
   const draft = await readJson(path.join(run, 'extract', 'draft.json')).catch(() => ({ home: {} }));
   const pageById = new Map(pages.map((p) => [p.id, p]));
   const shown = content.works.filter((w) => w.visible !== false && pageById.get(w.id) && !pageById.get(w.id).synthetic);
   const ranked = [...shown].sort((a, b) => (b.media.length >= 2) - (a.media.length >= 2));
-  const n = Math.min(4, ranked.length);
+  const n = Math.min(max, ranked.length);
   const works = [...new Set(Array.from({ length: n }, (_, i) => ranked[Math.floor((i * ranked.length) / n)]))];
   const indexes = (draft.home?.skip || []).map((id) => pageById.get(id)).filter(Boolean).slice(0, 2);
   return { works: works.map((w) => w.id), urls: ['/', ...indexes.map((p) => new URL(p.url).pathname), ...works.map((w) => new URL(pageById.get(w.id).url).pathname)] };
@@ -170,6 +170,7 @@ export async function buildTheme(run) {
   const targets = await layoutTargets(run);
   const pick = targets.works.map((id) => shown.find((w) => w.id === id)).filter(Boolean);
   const samples = (await Promise.all(pick.map(async (w) => ({ work: w, dom: await loadDom(pageById.get(w.id).dir) })))).filter((s) => s.dom);
+  const aliasIds = new Set(['home', ...(draft.home?.skip || [])]);
   const traits = Object.assign({}, ...[homeDom, ...samples.map((s) => s.dom)].map((d) => d.fontTraits || {}));
 
   // ----- colour and body type
@@ -216,9 +217,13 @@ export async function buildTheme(run) {
   if (navNodes.length >= 3) {
     const stacked = columnsOf(navNodes.map((n) => n.rect), 40).sort((a, b) => b.items.length - a.items.length)[0];
     const distinctY = new Set(stacked.items.map((r) => Math.round(r.y / 6))).size;
-    if (stacked.items.length >= Math.max(3, navNodes.length * 0.6) && distinctY >= stacked.items.length * 0.8 && stacked.x < vw * 0.3) {
+    const isColumn = stacked.items.length >= Math.max(3, navNodes.length * 0.6) && distinctY >= stacked.items.length * 0.8;
+    if (isColumn && stacked.x < vw * 0.3) {
       nav.placement = 'side';
       sideWidth = Math.max(...stacked.items.map((r) => r.x + Math.min(r.w, 260)));
+    } else if (isColumn && stacked.x > vw * 0.62) {
+      nav.placement = 'side'; nav.side = 'right';
+      sideWidth = vw - stacked.x + 30;
     } else {
       const minX = Math.min(...navNodes.map((n) => n.rect.x)), maxX = Math.max(...navNodes.map((n) => n.rect.x + n.rect.w));
       const mid = (minX + maxX) / 2;
@@ -238,14 +243,32 @@ export async function buildTheme(run) {
   const navSpacing = px(navStyle('letterSpacing', '0px')) || 0;
   const navWeight = Number(navStyle('fontWeight', weight)) || weight;
   const navStack = navStyle('fontFamily', bodyStack);
+  const navColor = navStyle('color', null);
+  const navItalic = navStyle('fontStyle', 'normal') === 'italic';
+  // A side menu whose lines share a centre rather than a left edge is centred.
+  if (nav.placement === 'side' && navNodes.length >= 3) {
+    const mids = navNodes.map((n) => n.rect.x + n.rect.w / 2), lefts = navNodes.map((n) => n.rect.x);
+    if (Math.max(...mids) - Math.min(...mids) < 8 && Math.max(...lefts) - Math.min(...lefts) > 14) nav.align = 'center';
+  }
 
   // ----- wordmark: a logo picture or the site's name as text
   const isHome = (n) => n.href && idOf(n.href) === 'home';
-  const headerZone = (n) => (nav.placement === 'side' ? n.rect.x < Math.max(sideWidth + 60, vw * 0.3) && n.rect.y < vh : n.rect.y < 260);
-  const logoNode = [menuDom, homeDom].flatMap((d) => d.nodes.filter((n) => n.tag === 'img' && n.src && !n.src.startsWith('data:') && !n.hidden && headerZone(n) && n.rect.w >= 36 && n.rect.w <= 640 && n.rect.h >= 16 && n.rect.h <= 320
-    && (isHome(n) || (chromeKeys.has(imageKey(n.src)) && !n.href && n.rect.w >= 70))))[0];
+  const isHomeish = (n) => n.href && aliasIds.has(idOf(n.href));
+  const headerZone = (n) => (nav.placement === 'side' ? (nav.side === 'right' ? n.rect.x > vw - sideWidth - 60 : n.rect.x < Math.max(sideWidth + 60, vw * 0.3)) && n.rect.y < vh : n.rect.y < 260);
+  // A picture that links home, a shared picture in the header, a small painted
+  // link home (Webflow), or, on a one-page site, a drawn wordmark above the work.
+  const bgUrl = (n) => n.backgroundImage?.match(/url\(["']?([^"')]+)["']?\)/)?.[1];
+  const logoSized = (n) => !n.hidden && headerZone(n) && n.rect.w >= 36 && n.rect.w <= 640 && n.rect.h >= 16 && n.rect.h <= 320;
+  let logoNode = [menuDom, homeDom].flatMap((d) => d.nodes.filter((n) => n.tag === 'img' && n.src && !n.src.startsWith('data:') && logoSized(n)
+    && (isHomeish(n) || (chromeKeys.has(imageKey(n.src)) && !n.href && n.rect.w >= 70))))[0];
+  if (!logoNode) {
+    const painted = [menuDom, homeDom].flatMap((d) => d.nodes.filter((n) => !n.text && isHomeish(n) && bgUrl(n) && !bgUrl(n).startsWith('data:') && logoSized(n)))[0];
+    if (painted) logoNode = { ...painted, src: bgUrl(painted) };
+  }
+  if (!logoNode && onePage) logoNode = homeDom.nodes.filter((n) => n.tag === 'img' && /\.svg(\?|$)/i.test(n.src || '') && !n.hidden && n.rect.y < vh && n.rect.w >= 200 && n.rect.h >= 40)[0];
   const titleNode = [menuDom, homeDom].flatMap((d) => d.nodes.filter((n) => n.text && !n.hidden && isHome(n) && headerZone(n) && n.text.trim().length <= 40))[0];
-  const logo = logoNode ? { src: logoNode.src, width: Math.round(logoNode.rect.w), height: Math.round(logoNode.rect.h), alt: content.site.title } : null;
+  const logo = logoNode ? { src: new URL(logoNode.src, origin + '/').href, width: Math.round(logoNode.rect.w), height: Math.round(logoNode.rect.h), alt: content.site.title } : null;
+  if (logoNode && nav.placement === 'top' && Math.abs(logoNode.rect.x + logoNode.rect.w / 2 - vw / 2) < vw * 0.06) nav.align = 'center';
   const titleSize = titleNode ? clamp(px(titleNode.style.fontSize) || fontSize, 10, 72) : fontSize;
   const titleWeight = titleNode ? Number(titleNode.style.fontWeight) || weight : weight;
   const titleStack = titleNode?.style.fontFamily || bodyStack;
@@ -278,6 +301,8 @@ export async function buildTheme(run) {
   // ----- index grid: measured where the original lists its works
   const coverKeys = new Map();
   for (const [id, list] of Object.entries(covers)) for (const c of list) coverKeys.set(c.key, id);
+  const leadWork = onePage ? content.works.find((w) => w.visible !== false) : null;
+  if (leadWork) for (const m of pageById.get(leadWork.id).media) if (!coverKeys.has(m.key)) coverKeys.set(m.key, leadWork.id);
   const indexDirs = [home, ...(draft.home?.skip || []).map((id) => pageById.get(id)?.dir).filter(Boolean)];
   let grid = null;
   for (const dir of indexDirs) {
@@ -300,6 +325,7 @@ export async function buildTheme(run) {
     const perRow = median(rows.map((r) => r.items.length));
     const w = median(head.map((r) => r.w));
     g.left = Math.min(...head.map((r) => r.x));
+    g.top = Math.min(...head.map((r) => r.y));
     g.right = Math.max(...head.map((r) => r.x + r.w));
     // Gap: the smallest clear space between a picture and the next one to its right in the same row.
     const gapsX = rows.flatMap((r) => { const it = [...r.items].sort((a, b) => a.x - b.x); return it.slice(1).map((c, i) => c.x - (it[i].x + it[i].w)); }).filter((d) => d > -6 && d < 240);
@@ -361,55 +387,205 @@ export async function buildTheme(run) {
   }
 
   // ----- work page: how pictures and words are arranged
-  const wk = { cols: 1, width: 0.7, gap: 16, text: 'above', align: 'center', textWidth: 640, basis: 0 };
+  const wk = { cols: 1, width: 0.7, gap: 16, text: 'above', align: 'center', textWidth: 640, basis: 0, media: 'stack', stage: 0.86, index: false };
   const perPage = [];
-  for (const s of samples) {
+  const loadLayout = (dir) => readDom(path.join(run, 'crawl', dir, 'dom-layout.json')).catch(() => null);
+  const sideLeft = nav.placement === 'side' && nav.side !== 'right' ? sideWidth : 0;
+  const sideRight = nav.placement === 'side' && nav.side === 'right' ? sideWidth : 0;
+  const allCoverKeys = new Set(Object.values(covers).flat().map((c) => c.key));
+  const arranged = new Map(); // work id -> media key -> { span, row }
+  const rawRows = new Map();
+  for (const work of [...shown, ...(leadWork ? [leadWork] : [])]) {
+    const page = pageById.get(work.id);
+    const real = await loadLayout(page.dir);
+    if (!real) continue;
+    const s = { work, dom: real };
     const nodes = own(s.dom);
-    const frame = s.dom.overlay ? { x: s.dom.overlay.x || 0, w: s.dom.overlay.w || vw } : { x: nav.placement === 'side' ? sideWidth : 0, w: vw - (nav.placement === 'side' ? sideWidth : 0) };
-    const imgs = nodes.filter((n) => ['img', 'video', 'iframe'].includes(n.tag) && !n.hidden && n.rect.w >= 160 && n.rect.h >= 100 && !(n.src && chromeKeys.has(imageKey(n.src)))).map((n) => n.rect);
-    if (!imgs.length) continue;
+    const frame = s.dom.overlay ? { x: 0, w: s.dom.overlay.rect?.w || s.dom.overlay.w || vw } : { x: sideLeft, w: vw - sideLeft - sideRight };
+    // Only this work's own pictures: not the logo, menu icons or an index repeated under the work.
+    const keyOf = (n) => (n.tag === 'img' ? imageKey(n.src || '') : n.src);
+    const order = new Map(page.media.map((m, i) => [m.key, i]));
+    const firstByKey = new Map();
+    for (const n of nodes) {
+      if (!['img', 'video', 'iframe'].includes(n.tag) || !n.src || n.rect.w < 60 || n.rect.h < 40) continue;
+      const k = keyOf(n);
+      if (order.has(k) && !firstByKey.has(k)) firstByKey.set(k, n);
+    }
+    const mediaNodes = [...firstByKey.values()];
+    if (!mediaNodes.length) continue;
+    const kind = galleryKind(s.dom, mediaNodes);
+    const seen = kind === 'stack' ? mediaNodes.filter((n) => !n.hidden) : mediaNodes;
+    const imgs = (seen.length ? seen : mediaNodes).map((n) => n.rect);
     const rows = rowsOf(imgs);
     let cols = median(rows.map((r) => r.items.length));
-    const carousel = cols > 4 || (rows.length === 1 && imgs.length >= 4);
-    if (carousel) cols = 1;
-    const w = median(imgs.map((r) => r.w));
     const left = Math.min(...imgs.map((r) => r.x)), right = Math.max(...imgs.map((r) => r.x + r.w));
-    const span = carousel ? Math.min(w, frame.w) : right - left;
-    const texts = textsOf(nodes).filter((n) => !n.href && n.text.length >= 2 && !navNodes.some((v) => v.text === n.text));
-    const bodyTexts = texts.filter((n) => n.text.length >= 40);
-    const tb = bodyTexts.length ? bodyTexts : texts.filter((n) => n.text.trim().toLowerCase().startsWith((s.work.title || '\u0000').toLowerCase()));
+    const topY = Math.min(...imgs.map((r) => r.y)), bottomY = Math.max(...imgs.map((r) => r.y + r.h));
+    const colGaps = rows.filter((r) => r.items.length >= 2).flatMap((r) => { const it = [...r.items].sort((x, y) => x.x - y.x); return it.slice(1).map((c, i) => c.x - (it[i].x + it[i].w)); }).filter((d) => d >= 0 && d < 160);
+    const rowGaps = rows.slice(1).map((r, i) => r.top - rows[i].bottom).filter((d) => d >= 0 && d < 300);
+    const gap = median(colGaps.length ? colGaps : rowGaps) ?? 16;
+    let span = right - left;
+    if (kind === 'slideshow') cols = 1;
+    if (kind === 'strip') { cols = 1; span = Math.min(frame.w, vw - left); }
+    // Rows that do not overlap each other, whose pictures start on one line,
+    // can be rebuilt exactly, picture by picture. (Columns of differing
+    // heights cannot; those keep the column layout.)
+    const clean = kind === 'stack' && rows.every((r, i) => (i === 0 || r.top >= rows[i - 1].bottom - 6) && r.items.every((it) => Math.abs(it.y - r.top) <= 12));
+    if (clean && span > 100 && (work !== leadWork || rows.some((r) => r.items.length >= 2))) rawRows.set(work.id, { rows, gap, extent: span, frameW: s.dom.overlay ? frame.w : 0, nodes: mediaNodes, keyOf });
+    if (work === leadWork) continue;
+    // Words: the visible caption of a slideshow, else the page's paragraphs.
+    const captionLines = new Set(page.media.flatMap((m) => (m.caption || '').split('\n')).map((t) => t.trim()).filter(Boolean));
+    const texts = textsOf(nodes).filter((n) => n.text.length >= 2 && !isControl(n.text) && !navNodes.some((v) => v.text === n.text));
+    const caps = texts.filter((n) => captionLines.has(n.text.trim()));
+    const bodyTexts = texts.filter((n) => !n.href && n.text.length >= 40);
+    const tb = caps.length ? caps : bodyTexts.length ? bodyTexts : texts.filter((n) => !n.href && n.text.trim().toLowerCase().startsWith((work.title || '\u0000').toLowerCase()));
     let text = 'above';
     if (tb.length) {
       const tl = Math.min(...tb.map((n) => n.rect.x)), tr = Math.max(...tb.map((n) => n.rect.x + Math.min(n.rect.w, 900)));
       const ty = median(tb.map((n) => n.rect.y));
-      const firstY = Math.min(...imgs.map((r) => r.y)), lastY = Math.max(...imgs.map((r) => r.y + r.h));
-      if (!carousel && tr <= left + 8 && ty < lastY) text = 'left';
-      else if (!carousel && tl >= right - 8 && ty < lastY) text = 'right';
-      else text = ty <= firstY + 20 ? 'above' : 'below';
+      if ((sideLeft && tr <= sideLeft + 40) || (sideRight && tl >= vw - sideRight - 40)) text = 'side';
+      else if (kind !== 'strip' && tr <= left + 8 && ty < bottomY) text = 'left';
+      else if (kind !== 'strip' && tl >= right - 8 && ty < bottomY) text = 'right';
+      else text = ty <= topY + 20 ? 'above' : 'below';
     }
     const centred = Math.abs((left + right) / 2 - (frame.x + frame.w / 2)) < frame.w * 0.06;
-    const colGaps = rows.filter((r) => r.items.length >= 2).flatMap((r) => r.items.slice(1).map((it, i) => it.x - (r.items[i].x + r.items[i].w))).filter((d) => d >= 0 && d < 160);
-    const rowGaps = rows.slice(1).map((r, i) => r.top - rows[i].bottom).filter((d) => d >= 0 && d < 300);
-    perPage.push({ cols, width: clamp(span / frame.w, 0.25, 1), gap: median(colGaps.length ? colGaps : rowGaps) ?? 16, text, align: centred ? 'center' : 'left', textWidth: tb.length ? median(tb.map((n) => n.rect.w)) : 640 });
+    // The whole index again under the work (common on Cargo).
+    const others = new Set(nodes.filter((n) => n.tag === 'img' && n.src && !order.has(imageKey(n.src)) && allCoverKeys.has(imageKey(n.src))).map((n) => imageKey(n.src)));
+    perPage.push({ kind, cols, spanPx: span, left, right, top: Math.min(topY, ...tb.filter((n) => n.rect.x >= frame.x && n.rect.x < vw - sideRight).map((n) => n.rect.y)), panelW: s.dom.overlay ? frame.w : 0, width: clamp(span / frame.w, 0.25, 1), gap, text, align: centred ? 'center' : 'left', textWidth: tb.length ? median(tb.map((n) => n.rect.w)) : 640,
+      stage: clamp((kind === 'strip' ? median(imgs.map((r) => r.h)) : bottomY - topY) / vh, 0.3, 1), index: !s.dom.overlay && others.size >= Math.min(6, Math.max(3, shown.length * 0.5)), many: mediaNodes.length >= 3 });
   }
   if (perPage.length) {
-    wk.cols = clamp(Math.round(top(perPage, (p) => p.cols)), 1, 4);
-    wk.width = round(median(perPage.map((p) => p.width)));
-    wk.gap = Math.round(clamp(median(perPage.map((p) => p.gap)), 0, 80));
-    wk.text = top(perPage, (p) => p.text);
-    wk.align = top(perPage, (p) => p.align);
-    wk.textWidth = Math.round(clamp(median(perPage.map((p) => p.textWidth)), 240, 900));
+    // A slideshow or strip is how the site shows any work with several pictures.
+    const multi = perPage.filter((p) => p.many);
+    wk.media = top(multi.length ? multi : perPage, (p) => p.kind) || 'stack';
+    const like = perPage.filter((p) => p.kind === wk.media || !p.many);
+    const basis = perPage.filter((p) => p.kind === wk.media).length ? perPage.filter((p) => p.kind === wk.media) : like;
+    wk.cols = clamp(Math.round(top(basis, (p) => p.cols)), 1, 4);
+    wk.width = round(median(basis.map((p) => p.width)));
+    wk.gap = Math.round(clamp(median(basis.map((p) => p.gap)), 0, 80));
+    wk.text = top(basis, (p) => p.text);
+    wk.align = top(basis, (p) => p.align);
+    wk.textWidth = Math.round(clamp(median(basis.map((p) => p.textWidth)), 240, 900));
+    wk.stage = round(median(basis.map((p) => p.stage)));
+    wk.index = perPage.filter((p) => p.index).length >= perPage.length * 0.5;
     wk.basis = perPage.length;
   }
-
   // ----- page padding and sidebar
+  // Two different insets: the header's (--pad) and the content's (--gutter).
   const leftEdges = [...homeTexts, ...sampleTexts].map((n) => n.rect.x).filter((x) => x > 0 && x < 160);
   const measured = g.basis > 0 && g.right > g.left && !g.fit;
-  const pad = Math.round(clamp(measured && nav.placement !== 'side' ? Math.min(g.left, median(leftEdges) ?? g.left) : median(leftEdges) ?? 16, 4, 96));
-  if (nav.placement === 'side') {
-    const contentLeft = measured ? g.left : sideWidth + 40;
-    sideWidth = Math.round(clamp(Math.max(sideWidth + 16, contentLeft - 8), 140, 360));
+  const stackPages = perPage.filter((p) => p.kind === wk.media);
+  // The widest pages define the margin (a low percentile, so one full-bleed page does not erase it).
+  const low = (a) => [...a].sort((x, y) => x - y)[Math.floor(a.length * 0.2)];
+  const contentLeft = measured ? g.left : stackPages.length ? low(stackPages.map((p) => p.left)) : null;
+  const contentRight = measured ? g.right : stackPages.length ? vw - low(stackPages.map((p) => vw - p.right)) : null;
+  const contentTop = measured && g.top != null ? g.top : stackPages.length ? median(stackPages.map((p) => p.top)) : null;
+  const side = nav.placement === 'side';
+  let pad = Math.round(clamp(measured && !side ? Math.min(g.left, median(leftEdges) ?? g.left) : median(leftEdges) ?? 16, 4, 96));
+  let gutter = pad, mainTop = pad;
+  if (side && nav.side === 'right') {
+    pad = 30;
+    sideWidth = Math.round(clamp(contentRight != null && wk.media !== 'strip' ? Math.min(sideWidth + 60, Math.max(sideWidth, vw - contentRight)) : sideWidth, 140, 420));
+    gutter = contentLeft != null ? Math.round(clamp(contentLeft, 0, 160)) : pad;
+  } else if (side) {
+    const navLeft = Math.min(...navNodes.map((n) => n.rect.x), logoNode?.rect.x ?? Infinity, titleNode?.rect.x ?? Infinity);
+    if (Number.isFinite(navLeft)) pad = Math.round(clamp(navLeft, 4, 96));
+    if (contentLeft != null) {
+      const right = wk.media === 'strip' && !measured ? 0 : clamp(vw - contentRight, 0, 160);
+      gutter = Math.round(Math.max(0, Math.min(right, contentLeft - (sideWidth + 16))));
+      sideWidth = Math.round(clamp(contentLeft - gutter, 140, 420));
+    } else sideWidth = Math.round(clamp(sideWidth + 40, 140, 420));
+  } else if (contentLeft != null) {
+    // The index and the work pages may be inset differently; the smaller inset is the page's margin.
+    const insets = [Math.min(contentLeft, vw - contentRight)];
+    if (stackPages.length) insets.push(Math.max(0, Math.min(...stackPages.map((p) => Math.min(p.left, vw - p.right)))));
+    gutter = Math.round(clamp(Math.min(...insets), 0, 200));
   }
+  if (side) mainTop = Math.round(clamp(contentTop ?? pad, 0, 200));
+  // The work page's width is a share of what is left inside the gutters.
+  if (stackPages.length) wk.width = round(clamp(median(stackPages.map((p) => p.spanPx / Math.max(200, p.panelW ? p.panelW - 2 * gutter : vw - (side ? sideWidth : 0) - 2 * gutter))), 0.25, 1));
+
+  // Each picture's share of its row. Rows are measured against the full
+  // content width, so a narrow, centred work stays narrow; beside a text
+  // column they are measured against the pictures' own extent.
+  const innerW = Math.max(200, vw - (side ? sideWidth : 0) - 2 * gutter);
+  const beside = wk.text === 'left' || wk.text === 'right';
+  for (const [id, r] of rawRows) {
+    const full = beside ? r.extent : Math.max(r.extent, r.frameW ? r.frameW - 2 * gutter : innerW);
+    const byRect = new Map();
+    for (const row of r.rows) [...row.items].sort((x, y) => x.x - y.x).forEach((rect, i) => byRect.set(rect, { span: Math.min(1, Math.floor(((rect.w + r.gap) / (full + r.gap)) * 1000) / 1000), row: i === 0 }));
+    arranged.set(id, new Map(r.nodes.filter((n) => byRect.has(n.rect)).map((n) => [r.keyOf(n), byRect.get(n.rect)])));
+  }
+  // Write each work's own arrangement into the content.
+  let arrangedCount = 0;
+  for (const w of content.works) {
+    const a = arranged.get(w.id), keys = pageById.get(w.id)?.media.map((m) => m.key) || [];
+    for (const m of w.media) { delete m.span; delete m.row; }
+    if (!a || (wk.media !== 'stack' && w !== leadWork) || keys.length !== w.media.length || !keys.every((k) => a.has(k))) continue;
+    w.media.forEach((m, i) => { const x = a.get(keys[i]); m.span = x.span; if (x.row) m.row = true; });
+    arrangedCount++;
+  }
+  // ----- the menu itself, as the original has it: the same entries in the
+  // same order, with indented sub-entries, labels that are not links, and
+  // links that leave the site. Used when most of it can be pointed at the
+  // rebuilt pages; otherwise the menu is put together from the works and pages.
+  {
+    const dom = navNodes.every((n) => menuDom.nodes.includes(n)) ? menuDom : homeDom;
+    const xs = navNodes.map((n) => n.rect.x), ys = navNodes.map((n) => n.rect.y);
+    const minX = Math.min(...xs), minY = Math.min(...ys), maxY = Math.max(...ys.map((y, i) => y + navNodes[i].rect.h));
+    const side = nav.placement === 'side';
+    const inBand = (n) => (side ? n.rect.x >= minX - 12 && n.rect.x <= minX + 70 && n.rect.y >= minY - 40 && n.rect.y <= maxY + 260 : n.rect.y + n.rect.h / 2 >= minY - 6 && n.rect.y + n.rect.h / 2 <= maxY + 6);
+    const title = (content.site.title || '').trim().toLowerCase();
+    const cand = navNodes.length >= 2 ? dom.nodes.filter((n) => n.text && !n.hidden && !n.text.includes('\n') && n.text.trim().length >= 1 && n.text.trim().length <= 40 && inBand(n)
+      && n.text.trim().toLowerCase() !== title && (n.href || (side && n.rect.y > minY - 60 && n.rect.y < maxY))) : [];
+    const at = new Map(dom.nodes.map((n, i) => [n, i]));
+    if (side && cand.length >= 2) {
+      // Folders: entries tucked away under a label until it is clicked sit between the visible ones in the page's own order.
+      const first = Math.min(...cand.map((n) => at.get(n))), last = Math.max(...cand.map((n) => at.get(n)));
+      const tucked = dom.nodes.filter((n, i) => i > first && i < last && n.hidden && n.text && n.href && !n.text.includes('\n') && n.text.trim().length <= 40 && n.rect.x >= minX - 12 && n.rect.x <= minX + 70 && n.rect.w <= 420);
+      for (const n of tucked) n.tucked = true;
+      cand.push(...tucked);
+    }
+    cand.sort(side ? (a, b) => at.get(a) - at.get(b) : (a, b) => a.rect.x - b.rect.x);
+    const workIds = new Map(content.works.map((w) => [w.id, w])), sectionIds = new Set((content.sections || []).map((x) => x.id));
+    const slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    const items = [];
+    let unresolved = 0, internal = 0, prevBottom = null;
+    const seen = cand.filter((n) => !n.tucked);
+    const lineGap = median(seen.slice(1).map((n, i) => n.rect.y - (seen[i].rect.y + seen[i].rect.h)).filter((g) => g >= 0)) || 0;
+    for (const n of cand) {
+      const label = n.text.trim();
+      let href = null, section;
+      if (/^(log ?in|sign ?in|cart|search|menu|close)$/i.test(label)) continue;
+      if (n.href && !/^#|^javascript:/.test(n.href)) {
+        if (/^(mailto:|tel:)/.test(n.href)) href = n.href;
+        else {
+          const id = idOf(n.href);
+          if (id && (workIds.has(id) || pageIds.has(id))) { href = `/${id}/`; internal++; }
+          else if (sectionIds.has(slug(label)) || (id && sectionIds.has(id))) { section = sectionIds.has(slug(label)) ? slug(label) : id; href = `/#${section}`; internal++; }
+          else if (id && aliasIds.has(id)) { href = '/'; internal++; }
+          else if (/^https?:/.test(n.href) && !n.href.startsWith(origin)) href = n.href;
+          else if (/^#|^javascript:/.test(n.href) || !id) href = null;
+          else { unresolved++; continue; }
+        }
+      }
+      if (items.some((it) => it.label === label && it.href === href)) continue;
+      const it = { label, href };
+      if (section) it.section = section;
+      if (side && (n.tucked || n.rect.x >= minX + 4)) it.level = 1;
+      if (n.tucked) it.tucked = true;
+      if (side && !n.tucked && prevBottom != null && n.rect.y - prevBottom > Math.max(10, lineGap * 2.2)) it.gap = true;
+      if (!n.tucked) prevBottom = n.rect.y + n.rect.h;
+      items.push(it);
+    }
+    // (A band of links taller than a menu bar, or a very long one, is an index of the works, not a menu.)
+    const menuLike = side ? items.length <= 45 : maxY - minY <= 90 && items.length <= 14;
+    if (menuLike && internal >= 2 && unresolved <= items.length * 0.34) {
+      content.site.menu = items;
+      // What the menu links to is part of the site, whatever the index shows.
+      for (const it of items) { const w = it.href && workIds.get(it.href.replace(/\//g, '')); if (w && w.visible === false && w.media?.length) w.visible = true; }
+    } else delete content.site.menu;
+  }
+  await writeFile(path.join(run, 'site', 'content', 'site.json'), JSON.stringify(content, null, 2));
 
   // ----- fonts
   const [fBody, fHead, fNav, fTitle, fIntro] = await Promise.all([
@@ -420,6 +596,7 @@ export async function buildTheme(run) {
   const faces = [...new Set(Object.values(fonts).map((f) => f.faces).filter(Boolean).flatMap((f) => f.split('\n')))].join('\n');
   const em = (v, size) => (v ? `${round(v / size, 3)}em` : '0');
 
+  const coverText = draft.home?.layout === 'cover' ? [...homeTexts].sort((a, b) => (px(b.style.fontSize) || 0) - (px(a.style.fontSize) || 0))[0] : null;
   const tokens = {
     '--bg': bg, '--fg': fg, '--muted': muted,
     '--font-body': fBody.css, '--font-size': `${round(clamp(fontSize, 11, 22))}px`, '--font-weight': weight,
@@ -427,24 +604,28 @@ export async function buildTheme(run) {
     '--font-heading': fHead.css, '--heading-size': `${round(hSize)}px`, '--heading-weight': hWeight, '--heading-line': hLine,
     '--heading-transform': hTransform, '--heading-spacing': em(hSpacing, hSize), '--heading-align': hAlign,
     '--heading-color': hColor && Math.abs(lum(hColor) - bgLum) >= 45 ? hColor : fg,
-    '--font-nav': fNav.css, '--nav-size': `${round(clamp(navSize, 10, 24))}px`, '--nav-weight': navWeight, '--nav-transform': navTransform, '--nav-spacing': em(navSpacing, navSize),
+    '--font-nav': fNav.css, '--nav-size': `${round(clamp(navSize, 10, 24))}px`, '--nav-weight': navWeight, '--nav-transform': navTransform, '--nav-spacing': em(navSpacing, navSize), '--nav-style': navItalic ? 'italic' : 'normal',
+    '--nav-color': navColor && Math.abs(lum(navColor) - bgLum) >= 45 ? navColor : fg,
     '--font-title': fTitle.css, '--title-size': `${round(titleSize)}px`, '--title-weight': titleWeight, '--title-transform': titleTransform, '--title-spacing': em(titleSpacing, titleSize), '--title-line': titleLine,
+    '--title-color': titleNode && Math.abs(lum(titleNode.style.color) - bgLum) >= 45 ? titleNode.style.color : fg,
     '--font-intro': fIntro.css, '--intro-size': `${round(introSize)}px`, '--intro-weight': introWeight, '--intro-line': introLine,
-    '--pad': `${pad}px`, '--gutter': `${pad}px`, '--gap': `${g.gap}px`, '--cols': g.cols, '--cell-ratio': g.ratio,
+    '--pad': `${pad}px`, '--gutter': `${gutter}px`, '--main-top': `${mainTop}px`, '--gap': `${g.gap}px`, '--cols': g.cols, '--cell-ratio': g.ratio,
     '--side-width': `${sideWidth || 220}px`, '--logo-width': logo ? `${logo.width}px` : 'auto',
-    '--work-cols': wk.cols, '--work-width': `${Math.round(wk.width * 100)}%`, '--work-gap': `${wk.gap}px`, '--text-width': `${wk.textWidth}px`,
-    '--cover-fit': g.fit || 'cover', '--cover-pad': g.coverPad || (g.fit ? '8%' : '0px'), '--rule': 'transparent',
+    '--work-cols': wk.cols, '--work-width': `${Math.round(wk.width * 100)}%`, '--work-gap': `${wk.gap}px`, '--text-width': `${wk.textWidth}px`, '--stage-height': `${Math.round(wk.stage * 100)}vh`,
+    '--caption-align': draft.home?.captionAlign || 'left', '--hero-width': `${Math.round((draft.home?.heroWidth || 1) * 100)}%`, '--splash-color': coverText?.style.color || 'rgb(255, 255, 255)', '--cover-fit': g.fit || 'cover', '--cover-pad': g.coverPad || (g.fit ? '8%' : '0px'), '--rule': 'transparent',
   };
   // A menu that names the works themselves (common with a sidebar and a small body of work).
   const shownIds = new Set(shown.map((w) => w.id));
   const namedInMenu = new Set(navNodes.map((n) => idOf(n.href)).filter((id) => shownIds.has(id))).size;
-  nav.listWorks = nav.placement === 'side' && shown.length <= 16 && (namedInMenu >= 2 || [...navIds].filter((id) => shownIds.has(id)).length >= Math.min(3, shown.length));
+  nav.listWorks = shown.length <= (nav.placement === 'side' ? 16 : 8) && (namedInMenu >= 2 || [...navIds].filter((id) => shownIds.has(id)).length >= Math.min(3, shown.length));
+  // A gallery home page under a name of our own making ("Work") has no menu entry of its own on the original.
+  { const lead = content.works.find((w) => w.visible !== false); if (nav.listWorks && lead && /^(work|selected-work|home-gallery|home-work)$/.test(lead.id) && lead.title === 'Work') nav.hideLead = true; }
   const design = {
     nav, logo,
-    grid: { kind: g.kind, caption: g.caption },
-    work: { text: wk.text, align: wk.align },
+    grid: { kind: g.kind, caption: g.caption, sizes: `(max-width: 480px) 100vw, (max-width: 800px) 50vw, ${Math.ceil(100 / g.cols)}vw` },
+    work: { text: wk.text, align: wk.align, media: wk.media, title: headingNodes.length > 0 || samples.length < 2, index: wk.index },
     intro: introSize >= fontSize * 1.6 ? 'statement' : 'plain',
-    ...(onePage ? { home: 'gallery' } : {}),
+    ...(onePage ? { home: 'gallery' } : draft.home?.layout === 'cover' && content.site.cover ? { home: 'cover' } : draft.home?.layout === 'hero' && content.site.cover ? { home: 'hero' } : {}),
   };
   const css = [
     `/* Measured from ${origin} by importer/src/theme.mjs. */`,
@@ -458,7 +639,7 @@ export async function buildTheme(run) {
     tokens, design,
     font: { original: fBody.original, used: fBody.name, substituted: fBody.substituted },
     fonts: Object.fromEntries(Object.entries(fonts).map(([k, f]) => [k, { original: f.original, used: f.name, substituted: f.substituted }])),
-    basis: { samplePages: samples.map((s) => s.work.id), bodyTextNodes: body.length, navLinks: navNodes.map((n) => n.text.trim()), gridCells: g.basis, workPagesMeasured: wk.basis, sideWidth },
+    basis: { samplePages: samples.map((s) => s.work.id), bodyTextNodes: body.length, navLinks: navNodes.map((n) => n.text.trim()), gridCells: g.basis, workPagesMeasured: wk.basis, worksArranged: arrangedCount, sideWidth },
   };
   await writeFile(path.join(run, 'extract', 'theme.json'), JSON.stringify(report, null, 2));
   return report;
@@ -468,5 +649,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!process.argv[2]) { console.error('usage: node src/theme.mjs runs/<host>'); process.exit(1); }
   const r = await buildTheme(path.resolve(process.argv[2]));
   const d = r.design, t = r.tokens;
-  console.log(`menu ${d.nav.placement}/${d.nav.align}/${d.nav.style} [${r.basis.navLinks.slice(0, 6).join('|')}] · ${d.logo ? `logo ${d.logo.width}x${d.logo.height}` : `title ${t['--title-size']} ${r.fonts.title.used}`} · grid ${t['--cols']} ${d.grid.kind} gap ${t['--gap']} ratio ${t['--cell-ratio']} cap ${d.grid.caption} (${r.basis.gridCells} cells) · work ${t['--work-cols']} col ${t['--work-width']} text ${d.work.text} ${d.work.align} (${r.basis.workPagesMeasured}p) · body ${t['--font-size']} ${r.font.used}${r.font.substituted ? `←${r.font.original}` : ''} · h ${t['--heading-size']} ${r.fonts.heading.used} · intro ${d.intro} ${t['--intro-size']} · pad ${t['--pad']} side ${r.basis.sideWidth} · ${t['--bg']}/${t['--fg']}`);
+  console.log(`menu ${d.nav.placement}/${d.nav.align}/${d.nav.style} [${r.basis.navLinks.slice(0, 6).join('|')}] · ${d.logo ? `logo ${d.logo.width}x${d.logo.height}` : `title ${t['--title-size']} ${r.fonts.title.used}`} · grid ${t['--cols']} ${d.grid.kind} gap ${t['--gap']} ratio ${t['--cell-ratio']} cap ${d.grid.caption} (${r.basis.gridCells} cells) · work ${d.work.media} ${t['--work-cols']} col ${t['--work-width']} text ${d.work.text} ${d.work.align}${d.work.index ? ' +index' : ''}${d.work.title ? '' : ' no-title'} (${r.basis.workPagesMeasured}p, ${r.basis.worksArranged} arranged) · body ${t['--font-size']} ${r.font.used}${r.font.substituted ? `←${r.font.original}` : ''} · h ${t['--heading-size']} ${r.fonts.heading.used} · intro ${d.intro} ${t['--intro-size']} · pad ${t['--pad']} side ${r.basis.sideWidth} · ${t['--bg']}/${t['--fg']}`);
 }
