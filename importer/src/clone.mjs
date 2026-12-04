@@ -5,15 +5,18 @@
 // copy looks like the original by construction.
 //
 //   node src/clone.mjs https://site.example [--out runs/site.example] [--max-pages 60] [--concurrency 5]
+//                      [--no-interact] [--interact-ms 22000] [--interact-clicks 60]
 //
 // Writes <out>/clone/dist/ (one index.html per page, same paths as the
 // original) and <out>/clone/pages.json. The original's scripts are not kept;
 // a small script of our own (clone-runtime.js) restores the common
-// interactions. Pictures, fonts and linked stylesheets still load from the
+// interactions, and replays what each page was seen to do when it was tried
+// out here (clone-states.mjs; --no-interact leaves that out). Pictures, fonts and linked stylesheets still load from the
 // original host: copying them over is a separate step before publishing.
 
 import { chromium } from 'playwright';
 import { localise } from './clone-assets.mjs';
+import { explore, timersLib } from './clone-states.mjs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
@@ -31,6 +34,10 @@ const out = path.resolve(flag('--out', path.join(here, '..', 'runs', host)), 'cl
 const dist = path.join(out, 'dist');
 const maxPages = Number(flag('--max-pages', 120));
 const concurrency = Number(flag('--concurrency', 5));
+// Trying each page out (pressing what can be pressed) and how much of that one page may take.
+const interact = !args.includes('--no-interact');
+const interactMs = Number(flag('--interact-ms', 22000));
+const interactClicks = Number(flag('--interact-clicks', 60));
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36';
 const VIEW = { width: 1440, height: 900 };
 const UA_PHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
@@ -54,6 +61,8 @@ const localPath = (key) => (key === '/' ? '/' : key.split('/').map(encodeURIComp
 // stands on its own, and returns it as text.
 async function serialise({ host, notPage }) {
   clearInterval(window.__ptNote);
+  // The page was tried out (clone-states.mjs): put back, node for node, as it stood before.
+  try { window.__ptx?.restore(); } catch {}
   for (const [c, beside] of window.__ptHiders || []) for (const el of document.querySelectorAll('.' + CSS.escape(c))) if (!beside.length || [...el.classList].some((o) => beside.includes(o))) el.classList.remove(c);
   // Read before anything is touched: rewriting a stylesheet makes the browser forget which typefaces it had loaded.
   const fontsUsed = [...new Set([...document.fonts].filter((f) => f.status === 'loaded').map((f) => f.family.replace(/^['"]|['"]$/g, '').toLowerCase()))];
@@ -130,14 +139,14 @@ async function serialise({ host, notPage }) {
   // The same styles written out inside every one of a page's self-contained parts can make a page
   // many megabytes. Styles repeated like that are kept once, in a file each part links to.
   const shared = {};
+  const hash = (text) => { let h1 = 0x811c9dc5, h2 = 5381; for (let i = 0; i < text.length; i++) { const c = text.charCodeAt(i); h1 = Math.imul(h1 ^ c, 16777619) >>> 0; h2 = (Math.imul(h2, 33) + c) >>> 0; } return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0'); };
+  const linkTo = (text) => {
+    const name = `shared-${hash(text)}.css`;
+    if (!shared[name]) { shared[name] = text; const pre = document.createElement('link'); pre.setAttribute('rel', 'preload'); pre.setAttribute('as', 'style'); pre.setAttribute('href', '/_portable/assets/' + name); pre.setAttribute('data-pt', 'shared'); document.head.prepend(pre); }
+    const l = document.createElement('link'); l.setAttribute('rel', 'stylesheet'); l.setAttribute('href', '/_portable/assets/' + name); l.setAttribute('data-pt', 'shared');
+    return l;
+  };
   {
-    const hash = (text) => { let h1 = 0x811c9dc5, h2 = 5381; for (let i = 0; i < text.length; i++) { const c = text.charCodeAt(i); h1 = Math.imul(h1 ^ c, 16777619) >>> 0; h2 = (Math.imul(h2, 33) + c) >>> 0; } return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0'); };
-    const linkTo = (text) => {
-      const name = `shared-${hash(text)}.css`;
-      if (!shared[name]) { shared[name] = text; const pre = document.createElement('link'); pre.setAttribute('rel', 'preload'); pre.setAttribute('as', 'style'); pre.setAttribute('href', '/_portable/assets/' + name); pre.setAttribute('data-pt', 'shared'); document.head.prepend(pre); }
-      const l = document.createElement('link'); l.setAttribute('rel', 'stylesheet'); l.setAttribute('href', '/_portable/assets/' + name); l.setAttribute('data-pt', 'shared');
-      return l;
-    };
     // Word for word the same in three or more places.
     const groups = new Map();
     for (const root of shadowRoots) for (const el of root.querySelectorAll('style')) { const t = el.textContent; if (t.length > 300) { if (!groups.has(t)) groups.set(t, []); groups.get(t).push(el); } }
@@ -183,65 +192,70 @@ async function serialise({ host, notPage }) {
     }
     return out.join(', ');
   };
-  for (const root of roots) {
-    for (const el of root.querySelectorAll('script, noscript, base, template:not([shadowrootmode]), link[rel~="preload"]:not([data-pt]), link[rel~="modulepreload"], link[rel~="prefetch"], link[rel~="dns-prefetch"], link[rel~="preconnect"], link[rel~="manifest"], link[rel~="canonical"], link[rel~="alternate"], link[as="script"], meta[http-equiv], meta[name="robots"]')) el.remove();
-    for (const el of root.querySelectorAll('*')) {
-      for (const a of [...el.attributes]) if (/^on/i.test(a.name)) el.removeAttribute(a.name);
-      const tag = el.tagName;
-      // Pictures and films asked for "with permission" are refused from a new address; ask plainly.
-      if (/^(IMG|VIDEO|AUDIO|SOURCE|LINK)$/.test(tag)) el.removeAttribute('crossorigin');
-      // Custom elements that act as links (Cargo's <media-item href>): point them at the copy too.
-      if (tag !== 'A' && tag !== 'AREA' && tag !== 'LINK' && tag !== 'BASE' && !el.namespaceURI?.includes('svg') && el.hasAttribute('href')) {
-        const href = el.getAttribute('href');
-        if (href && !/^(#|mailto:|tel:|javascript:|data:)/i.test(href)) { el.setAttribute('href', local(href) ?? abs(href)); el.setAttribute('data-pt-link', ''); }
-      }
-      if (tag === 'IMG') {
-        // What the browser chose to show, or what a lazy loader was going to put there.
-        let src = el.currentSrc || el.getAttribute('src') || el.getAttribute('data-src') || el.getAttribute('data-image') || '';
-        // A blank left where a picture was taken away again: put back the picture seen there earlier.
-        if ((!src || (src.startsWith('data:') && src.length < 400)) && window.__ptSeen?.get(el)) { src = window.__ptSeen.get(el); el.removeAttribute('srcset'); }
-        if (src && !src.startsWith('data:')) el.setAttribute('src', abs(src));
-        if (el.getAttribute('srcset')) el.setAttribute('srcset', srcset(el.getAttribute('srcset')));
-        el.removeAttribute('loading');
-        if (!el.getAttribute('srcset')) el.removeAttribute('sizes');
-      } else if (tag === 'SOURCE') {
-        if (el.getAttribute('srcset')) el.setAttribute('srcset', srcset(el.getAttribute('srcset')));
-        if (el.getAttribute('src')) el.setAttribute('src', abs(el.getAttribute('src')));
-      } else if (tag === 'VIDEO' || tag === 'AUDIO') {
-        const src = el.currentSrc || el.getAttribute('src');
-        if (src && !src.startsWith('blob:')) el.setAttribute('src', abs(src));
-        if (el.getAttribute('poster')) el.setAttribute('poster', abs(el.getAttribute('poster')));
-      } else if (tag === 'IFRAME') {
-        const r = el.getBoundingClientRect();
-        if (r.width < 4 || r.height < 4 || !el.getAttribute('src')) el.remove();
-        else el.setAttribute('src', abs(el.getAttribute('src')));
-      } else if (tag === 'A' || tag === 'AREA') {
-        const href = el.getAttribute('href');
-        if (href && !/^(#|mailto:|tel:|javascript:)/i.test(href)) el.setAttribute('href', local(href) ?? abs(href));
-        if (href && /^javascript:/i.test(href)) el.setAttribute('href', '#');
-      } else if (tag === 'FORM') {
-        if (el.getAttribute('action')) el.setAttribute('action', abs(el.getAttribute('action')));
-      } else if (tag === 'LINK' && el.getAttribute('href')) {
-        if (el.getAttribute('data-pt') !== 'shared') el.setAttribute('href', abs(el.getAttribute('href')));
-      } else if (tag === 'image' || tag === 'use') {
-        for (const k of ['href', 'xlink:href']) { const v = el.getAttribute(k); if (v && !v.startsWith('#') && !v.startsWith('data:')) el.setAttribute(k, abs(v)); }
-      } else if (tag === 'CANVAS') {
-        // A drawing made by script: keep it as the picture it was.
-        // The canvas itself stays (the page's styles and sizes are written for it); the copy's
-        // script paints the picture back in. An empty canvas, used only to hold a shape, stays empty.
-        try {
-          if (!el.getAttribute('data-pt-img')) {
-            const data = el.toDataURL('image/png');
-            const blank = document.createElement('canvas'); blank.width = el.width; blank.height = el.height;
-            if (data !== blank.toDataURL('image/png') && data.length < 400000) el.setAttribute('data-pt-img', data);
-          }
-        } catch {}
-      } else if (tag === 'INPUT' || tag === 'TEXTAREA') {
-        if (el.type === 'password') el.removeAttribute('value');
-      }
-      const style = el.getAttribute('style');
-      if (style && style.includes('url(')) el.setAttribute('style', cssUrls(style, location.href));
+  const DROP = 'script, noscript, base, template:not([shadowrootmode]), link[rel~="preload"]:not([data-pt]), link[rel~="modulepreload"], link[rel~="prefetch"], link[rel~="dns-prefetch"], link[rel~="preconnect"], link[rel~="manifest"], link[rel~="canonical"], link[rel~="alternate"], link[as="script"], meta[http-equiv], meta[name="robots"]';
+  // One element made to stand on its own. `live`: it is part of the page being shown (so the
+  // browser can be asked what it chose to load); otherwise it is a piece set aside by
+  // clone-states.mjs, which noted such facts on it beforehand.
+  const tidyEl = (el, live) => {
+    for (const a of [...el.attributes]) if (/^on/i.test(a.name)) el.removeAttribute(a.name);
+    const tag = el.tagName;
+    // Pictures and films asked for "with permission" are refused from a new address; ask plainly.
+    if (/^(IMG|VIDEO|AUDIO|SOURCE|LINK)$/.test(tag)) el.removeAttribute('crossorigin');
+    // Custom elements that act as links (Cargo's <media-item href>): point them at the copy too.
+    if (tag !== 'A' && tag !== 'AREA' && tag !== 'LINK' && tag !== 'BASE' && !el.namespaceURI?.includes('svg') && el.hasAttribute('href')) {
+      const href = el.getAttribute('href');
+      if (href && !/^(#|mailto:|tel:|javascript:|data:)/i.test(href)) { el.setAttribute('href', local(href) ?? abs(href)); el.setAttribute('data-pt-link', ''); }
     }
+    if (tag === 'IMG') {
+      // What the browser chose to show, or what a lazy loader was going to put there.
+      let src = (live ? el.currentSrc : el.getAttribute('data-pt-cur')) || el.getAttribute('src') || el.getAttribute('data-src') || el.getAttribute('data-image') || '';
+      // A blank left where a picture was taken away again: put back the picture seen there earlier.
+      if ((!src || (src.startsWith('data:') && src.length < 400)) && window.__ptSeen?.get(el)) { src = window.__ptSeen.get(el); el.removeAttribute('srcset'); }
+      if (src && !src.startsWith('data:')) el.setAttribute('src', abs(src));
+      if (el.getAttribute('srcset')) el.setAttribute('srcset', srcset(el.getAttribute('srcset')));
+      el.removeAttribute('loading');
+      if (!el.getAttribute('srcset')) el.removeAttribute('sizes');
+    } else if (tag === 'SOURCE') {
+      if (el.getAttribute('srcset')) el.setAttribute('srcset', srcset(el.getAttribute('srcset')));
+      if (el.getAttribute('src')) el.setAttribute('src', abs(el.getAttribute('src')));
+    } else if (tag === 'VIDEO' || tag === 'AUDIO') {
+      const src = (live ? el.currentSrc : el.getAttribute('data-pt-cur')) || el.getAttribute('src');
+      if (src && !src.startsWith('blob:')) el.setAttribute('src', abs(src));
+      if (el.getAttribute('poster')) el.setAttribute('poster', abs(el.getAttribute('poster')));
+    } else if (tag === 'IFRAME') {
+      const r = el.getBoundingClientRect();
+      if (live && (r.width < 4 || r.height < 4) || !el.getAttribute('src')) el.remove();
+      else el.setAttribute('src', abs(el.getAttribute('src')));
+    } else if (tag === 'A' || tag === 'AREA') {
+      const href = el.getAttribute('href');
+      if (href && !/^(#|mailto:|tel:|javascript:)/i.test(href)) el.setAttribute('href', local(href) ?? abs(href));
+      if (href && /^javascript:/i.test(href)) el.setAttribute('href', '#');
+    } else if (tag === 'FORM') {
+      if (el.getAttribute('action')) el.setAttribute('action', abs(el.getAttribute('action')));
+    } else if (tag === 'LINK' && el.getAttribute('href')) {
+      if (el.getAttribute('data-pt') !== 'shared') el.setAttribute('href', abs(el.getAttribute('href')));
+    } else if (tag === 'image' || tag === 'use') {
+      for (const k of ['href', 'xlink:href']) { const v = el.getAttribute(k); if (v && !v.startsWith('#') && !v.startsWith('data:')) el.setAttribute(k, abs(v)); }
+    } else if (tag === 'CANVAS' && live) {
+      // A drawing made by script: keep it as the picture it was.
+      // The canvas itself stays (the page's styles and sizes are written for it); the copy's
+      // script paints the picture back in. An empty canvas, used only to hold a shape, stays empty.
+      try {
+        if (!el.getAttribute('data-pt-img')) {
+          const data = el.toDataURL('image/png');
+          const blank = document.createElement('canvas'); blank.width = el.width; blank.height = el.height;
+          if (data !== blank.toDataURL('image/png') && data.length < 400000) el.setAttribute('data-pt-img', data);
+        }
+      } catch {}
+    } else if (tag === 'INPUT' || tag === 'TEXTAREA') {
+      if (el.type === 'password') el.removeAttribute('value');
+    }
+    const style = el.getAttribute('style');
+    if (style && style.includes('url(')) el.setAttribute('style', cssUrls(style, location.href));
+  };
+  for (const root of roots) {
+    for (const el of root.querySelectorAll(DROP)) el.remove();
+    for (const el of root.querySelectorAll('*')) tidyEl(el, true);
   }
   const head = document.head;
   for (const el of head.querySelectorAll('meta[charset]')) el.remove();
@@ -251,19 +265,23 @@ async function serialise({ host, notPage }) {
   // One stylesheet of the artist's own, loaded last by every page: a change to the look of the
   // whole site is then a change to one file.
   const ed = document.createElement('link'); ed.setAttribute('rel', 'stylesheet'); ed.setAttribute('href', '/_portable/edits.css'); ed.setAttribute('data-pt', 'shared'); head.append(ed);
+  // What the page was seen to do when tried out, written into it for runtime.js to replay.
+  let packed = null;
+  try { packed = window.__ptx?.pack({ tidyEl, DROP, linkTo, sheetText }) || null; } catch (e) { packed = { stats: { error: 'pack: ' + String(e.message || e).slice(0, 160) }, links: [] }; }
   const rt = document.createElement('script'); rt.setAttribute('src', '/_portable/runtime.js'); rt.setAttribute('defer', ''); document.body.append(rt);
 
   const root = document.documentElement;
   const attrs = [...root.attributes].map((a) => ` ${a.name}="${a.value.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`).join('');
   const inner = root.getHTML ? root.getHTML({ serializableShadowRoots: true, shadowRoots }) : root.innerHTML;
-  const found = [...new Set(roots.flatMap((r) => [...r.querySelectorAll('a[href], [data-pt-link]')].map((a) => a.getAttribute('href'))))];
+  const found = [...new Set([...roots.flatMap((r) => [...r.querySelectorAll('a[href], [data-pt-link]')].map((a) => a.getAttribute('href'))), ...(packed?.links || []).map((l) => l[0])])];
   const names = {};
   for (const r of roots) for (const a of r.querySelectorAll('a[href], [data-pt-link]')) {
     const t = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim();
     const h = a.getAttribute('href');
     if (t && t.length <= 48 && !(h in names)) names[h] = t;
   }
-  return { html: `<!doctype html>\n<html${attrs}>${inner}</html>\n`, title: document.title, links: found, names, orig: origOf, shared, fonts: fontsUsed, height: document.documentElement.scrollHeight, sheets: links.length, shadow: shadowRoots.length };
+  for (const [h, t] of packed?.links || []) if (t && t.length <= 48 && !(h in names)) names[h] = t;
+  return { html: `<!doctype html>\n<html${attrs}>${inner}</html>\n`, title: document.title, links: found, names, orig: origOf, shared, fonts: fontsUsed, height: document.documentElement.scrollHeight, sheets: links.length, shadow: shadowRoots.length, interact: packed?.stats || null };
 }
 
 // A browser writes a page out as a few enormous lines. A line break just inside the end of each
@@ -312,6 +330,15 @@ async function settle(page) {
       tick();
     }), Math.min(600, spare)).catch(() => 0);
   }
+  // Galleries that run sideways load and show their pictures as they come into view across: run along each once too.
+  await page.evaluate(async () => {
+    const wide = [...document.querySelectorAll('body *')].filter((el) => el.scrollWidth > el.clientWidth + 40 && el.clientWidth > innerWidth * 0.4 && el.clientHeight > 80 && /auto|scroll/.test(getComputedStyle(el).overflowX)).slice(0, 3);
+    const t0 = Date.now();
+    for (const el of wide) {
+      for (let x = 0; x < el.scrollWidth && Date.now() - t0 < 6000; x += el.clientWidth * 0.7) { el.scrollLeft = x; await new Promise((r) => setTimeout(r, 160)); }
+      el.scrollLeft = 0;
+    }
+  }).catch(() => {});
   lap('scrolled');
   await page.evaluate(() => window.scrollTo(0, 0));
   // Pictures on the first screen, and fonts, before the copy is taken.
@@ -327,29 +354,70 @@ async function settle(page) {
   await scrollStates(page).catch(() => {});
   lap('states');
   await reveal(page).catch((e) => { if (process.env.PT_DEBUG) console.log("reveal failed", e.message); });
+  if (interact) { await scrollStates(page, true).catch(() => {}); await page.waitForTimeout(250); }
 }
 
 // Many sites change how they look once the page has been scrolled a little (a header that
 // shrinks, an introduction that folds away) by switching class names. Note which names switch
 // and how far down, so the copy can do the same.
-async function scrollStates(page) {
-  const tall = await page.evaluate(() => Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0) - innerHeight);
+// Two passes. The first (before reveal) looks only near the top, for headers. The second (after
+// reveal, and only when pages are replayed) goes all the way down for the fuller record: done
+// first, it would use up the one-time fades that reveal() needs to watch happen.
+async function scrollStates(page, deep = false) {
+  // The page may scroll inside a box of its own rather than as a whole.
+  const tall = await page.evaluate((inner) => {
+    const whole = Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0) - innerHeight;
+    if (whole >= 450 || !inner) return whole;
+    let box = null;
+    for (const el of document.querySelectorAll('body *')) {
+      if (el.scrollHeight - el.clientHeight < 450 || el.clientWidth < innerWidth * 0.6 || el.clientHeight < innerHeight * 0.6) continue;
+      if (/auto|scroll/.test(getComputedStyle(el).overflowY)) { box = el; break; }
+    }
+    window.__ptBox = box;
+    return box ? box.scrollHeight - box.clientHeight : whole;
+  }, interact);
   if (tall < 450) return;
-  const snap = () => page.evaluate(() => { window.__ptEls = window.__ptEls || [document.documentElement, ...document.querySelectorAll('body, body *')].slice(0, 6000); return window.__ptEls.map((el) => el.getAttribute('class') || ''); });
+  const go = (y) => page.evaluate((yy) => (window.__ptBox ? window.__ptBox.scrollTo(0, yy) : window.scrollTo(0, yy)), y);
+  // Class names reveal() took off (the site's "not yet scrolled to") are left out: the copy shows those things for good.
+  const snap = () => page.evaluate(() => {
+    window.__ptEls = window.__ptEls || [document.documentElement, ...document.querySelectorAll('body, body *')].slice(0, 6000);
+    const hid = new Set((window.__ptHiders || []).map(([c]) => c));
+    const cls = (el) => { const c = el.getAttribute('class') || ''; return hid.size ? c.split(/\s+/).filter((w) => w && !hid.has(w)).join(' ') : c; };
+    return window.__ptEls.map((el) => [cls(el), el.getAttribute('style') || '']);
+  });
   const top = await snap();
   const changed = new Map();
-  for (const [y, from] of [[30, 5], [400, 120]]) {
-    await page.evaluate((yy) => window.scrollTo(0, yy), y);
+  // Further down as well when the page is to be replayed: a header that hides, a bar that fills, things that drift.
+  const stops = [[30, 5], [400, 120]];
+  if (deep) for (const y of [900, ...[0.3, 0.45, 0.6, 0.8, 1].map((f) => Math.round(tall * f))]) { const last = stops[stops.length - 1][0]; if (y > last + 250 && stops.length < 8) stops.push([y, Math.round(last + (y - last) * 0.3)]); }
+  const seen = [];
+  for (const [y, from] of stops) {
+    if (y > tall + 200) break;
+    await go(y);
     await page.waitForTimeout(280);
     const now = await snap();
-    now.forEach((c, i) => { if (c !== top[i] && !changed.has(i)) changed.set(i, { cls: c, from }); });
+    seen.push({ y, from, now });
+    if (!deep && y <= 400 && !(await page.evaluate(() => !!window.__ptBox))) now.forEach((c, i) => { if (c[0] !== top[i][0] && !changed.has(i)) changed.set(i, { cls: c[0], from }); });
   }
-  await page.evaluate(() => window.scrollTo(0, 0));
+  await go(0);
   await page.waitForTimeout(320);
   const back = await snap();
   // Only what goes back to how it was at the top is a scrolled look; the rest simply happened once.
-  const keep = [...changed].filter(([i]) => back[i] === top[i]).slice(0, 40).map(([i, v]) => ({ i, ...v }));
-  await page.evaluate((list) => { for (const k of list) { window.__ptEls[k.i].setAttribute('data-pt-scrolled', k.cls); window.__ptEls[k.i].setAttribute('data-pt-scrolled-from', k.from); } delete window.__ptEls; }, keep);
+  const keep = [...changed].filter(([i]) => back[i][0] === top[i][0]).slice(0, 40).map(([i, v]) => ({ i, ...v }));
+  // The fuller record (every stop, styles too), for clone-states.mjs to save.
+  const tracks = [];
+  if (deep) top.forEach((t, i) => {
+    if (tracks.length >= 60) return;
+    const k = { i, c0: t[0] };
+    if (back[i][0] === t[0]) { let last = t[0]; for (const s of seen) if (s.now[i][0] !== last) { (k.c = k.c || []).push([s.from, s.now[i][0]]); last = s.now[i][0]; } }
+    if (back[i][1] === t[1] && seen.some((s) => s.now[i][1] !== t[1])) k.s = [[0, t[1]], ...seen.map((s) => [s.y, s.now[i][1]])];
+    if (k.c || k.s) tracks.push(k);
+  });
+  await page.evaluate(([list, tracks]) => {
+    for (const k of list) { window.__ptEls[k.i].setAttribute('data-pt-scrolled', k.cls); window.__ptEls[k.i].setAttribute('data-pt-scrolled-from', k.from); }
+    if (deep) window.__ptScroll = { box: window.__ptBox || null, list: tracks.map((k) => ({ ...k, el: window.__ptEls[k.i] })) };
+    delete window.__ptEls; delete window.__ptBox;
+  }, [keep, tracks]);
 }
 
 // Some sites fade things in as they are scrolled to, and hide them again once they are scrolled
@@ -469,8 +537,10 @@ async function wholeShot(page, file, h, view) {
   await sharp({ create: { width: view.width, height: total, channels: 3, background: '#ffffff' } }).composite(layers).jpeg({ quality: 72 }).toFile(file);
 }
 
+const spent = { copying: 0, trying: 0 }; // milliseconds, over all pages so far
+const memo = new Map(); // what kinds of thing did nothing on earlier pages
 // `phone`: the same page as a phone is given it, kept beside the desktop copy under _phone/.
-async function copyPage(context, url, key, phone = false, whole = false) {
+async function copyPage(context, url, key, phone = false, whole = false, tryOut = interact) {
   const page = await context.newPage();
   const t0 = Date.now();
   try {
@@ -507,6 +577,22 @@ async function copyPage(context, url, key, phone = false, whole = false) {
       await c.evaluate((el, src) => el.setAttribute('data-pt-img', src), `/_portable/${name}`);
     }
     const finalKey = pageKey(page.url());
+    // Try the page out: press what can be pressed and note what each press does (clone-states.mjs).
+    let tried = null;
+    if (tryOut) {
+      const at = page.url();
+      // Trying pages out may about double the time a copy takes, not more: once it has cost as
+      // much as the copying itself (and a little), each further page gets a quarter of the allowance.
+      const tight = spent.trying > spent.copying + 12000;
+      const allow = (tight ? 0.25 : 1) * (phone ? 0.6 : 1);
+      const began = Date.now();
+      spent.copying += began - t0;
+      tried = await explore(page, { phone, ms: Math.max(4000, Math.round(interactMs * allow)), clicks: Math.max(6, Math.round(interactClicks * allow)), keyOf: (u) => pageKey(u), debug: !!process.env.PT_DEBUG, memo }).catch((e) => ({ stats: { error: String(e.message || e).split('\n')[0] }, links: [], alive: false }));
+      spent.trying += Date.now() - began;
+      if (tight && tried.stats) tried.stats.tight = true;
+      // Should the page have got away from us all the same, it is loaded afresh and copied untouched.
+      if (!tried.alive || pageKey(page.url()) !== pageKey(at)) { await page.close().catch(() => {}); const again = await copyPage(context, url, key, phone, whole, false); if (again.interact === undefined) again.interact = { ...tried.stats, error: tried.stats.error || 'page was lost; copied without' }; again.links = [...(again.links || []), ...tried.links]; return again; }
+    }
     if (process.env.PT_DEBUG) console.log('to serialise', key, phone ? 'phone' : 'desk', Date.now() - t0);
     const r = await page.evaluate(serialise, { host, notPage: NOT_PAGE.source });
     if (process.env.PT_DEBUG) console.log('serialised', key, phone ? 'phone' : 'desk', Date.now() - t0);
@@ -517,7 +603,9 @@ async function copyPage(context, url, key, phone = false, whole = false) {
       const h = Math.min(8000, await page.evaluate(() => Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0)).catch(() => 0));
       if (h > view.height * 1.2) await Promise.race([wholeShot(page, path.join(shotDir, phone ? 'full-phone.jpg' : 'full.jpg'), h, view).catch(() => {}), new Promise((res) => setTimeout(res, 15000))]);
     }
-    return { key, url, finalKey, status: res?.status(), title: r.title, links: r.links, names: r.names, orig: r.orig, fonts: r.fonts, bytes: r.html.length, height: r.height, sheets: r.sheets, shadow: r.shadow, ms: Date.now() - t0 };
+    const row = { key, url, finalKey, status: res?.status(), title: r.title, links: [...r.links, ...(tried?.links || [])], names: r.names, orig: r.orig, fonts: r.fonts, bytes: r.html.length, height: r.height, sheets: r.sheets, shadow: r.shadow, ms: Date.now() - t0 };
+    if (tried) row.interact = r.interact || tried.stats;
+    return row;
   } catch (e) {
     return { key, url, error: String(e.message || e).split('\n')[0], ms: Date.now() - t0 };
   } finally {
@@ -528,7 +616,8 @@ async function copyPage(context, url, key, phone = false, whole = false) {
 const t0 = Date.now();
 await rm(out, { recursive: true, force: true });
 await mkdir(path.join(dist, '_portable'), { recursive: true });
-await writeFile(path.join(dist, '_portable', 'runtime.js'), await readFile(path.join(here, 'clone-runtime.js'), 'utf8'));
+// The runtime goes out without its notes and indents (whole-line comments only: nothing clever).
+await writeFile(path.join(dist, '_portable', 'runtime.js'), (await readFile(path.join(here, 'clone-runtime.js'), 'utf8')).split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('//')).join('\n') + '\n');
 await writeFile(path.join(dist, '_portable', 'edits.css'), '/* Changes to the look of the whole site go here. Every page loads this file last. */\n');
 
 const browser = await chromium.launch();
@@ -538,11 +627,14 @@ await context.route('**/*', (route) => (NOISE.test(route.request().url()) ? rout
 // so the desktop copy squeezed narrow is not what a phone visitor saw.
 const withPhone = !args.includes('--no-phone');
 const phoneContext = withPhone ? await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, userAgent: UA_PHONE }) : null;
+if (interact) for (const c of [context, phoneContext]) if (c) await c.addInitScript(timersLib);
 if (phoneContext) await phoneContext.route('**/*', (route) => (NOISE.test(route.request().url()) ? route.abort() : route.continue()));
 // Both copies of one page, taken side by side. The desktop one decides whether the page counts.
 async function copyBoth(url, key, whole = false) {
   const [desk, ph] = await Promise.all([copyPage(context, url, key, false, whole), phoneContext ? copyPage(phoneContext, url, key, true, whole) : null]);
   if (ph?.bytes && desk.bytes) { desk.phone = true; desk.fonts = [...new Set([...(desk.fonts || []), ...(ph.fonts || [])])]; }
+  // What trying the page out found, at each width: how much there was to press and how much of it the copy now does.
+  if (desk.interact || ph?.interact) { desk.interact = { desk: desk.interact || null, phone: ph?.interact || null }; if (ph?.links && desk.links) desk.links = [...new Set([...desk.links, ...ph.links.filter((l) => /^https?:/.test(l))])]; }
   return desk;
 }
 
@@ -573,7 +665,7 @@ async function worker() {
     active++;
     try {
       let timer;
-      const r = await Promise.race([copyBoth(urlOf.get(key), key, whole), new Promise((res) => { timer = setTimeout(() => res({ key, url: urlOf.get(key), error: 'timed out' }), 75000); })]);
+      const r = await Promise.race([copyBoth(urlOf.get(key), key, whole), new Promise((res) => { timer = setTimeout(() => res({ key, url: urlOf.get(key), error: 'timed out' }), 75000 + (interact ? interactMs + 15000 : 0)); })]);
       clearTimeout(timer);
       pages.push(r);
       if (r.links) enqueue(r.links, r.url, r.names, r.orig);

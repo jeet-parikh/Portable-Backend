@@ -47,7 +47,23 @@ Sites live in `app/data/sites/<host>/clone/` and each one is previewed at
 
 ## How the copy is made
 
-`importer/src/clone.mjs <url> <out dir>` opens every page of the site in a
+There are two ways, and the app picks one per site:
+
+| The site is… | Copied by | How it behaves like the original |
+|---|---|---|
+| made on a builder (Squarespace, Cargo, Wix, Format, Webflow, Adobe Portfolio…) | `clone.mjs`: finished pages without the builder's scripts | what each page does when clicked, hovered or scrolled is recorded while copying and replayed |
+| hand-made (React, Next, Vue, Svelte, Astro, plain HTML, self-hosted WordPress…) | `clone-live.mjs`: the site's own pages and scripts, with everything they load | by construction: it is the same code |
+
+`clone-live.mjs` exports `platformOf(url)`, which reads the home page and
+names the builder, or `null` for a hand-made site. A live copy checks itself
+before it is accepted (`clone-live-check.mjs`): every page is opened with the
+original out of reach, and must look like the original, load nothing from
+elsewhere that it needs, and respond to a few presses the way the original
+does. If it does not pass, the app copies the site as finished pages instead.
+
+### Builder sites: finished pages, with recorded interactions
+
+`importer/src/clone.mjs <url> --out <dir>` opens every page of the site in a
 real browser, twice (1440 wide and 390 wide), waits for it to settle, scrolls
 it through so everything that loads late has loaded, and writes down the page
 as the browser has it: the HTML after scripts have run, the stylesheets, and
@@ -63,6 +79,15 @@ Things it takes care of along the way:
   shared between pages rather than written into each one
 - headers that change once the page is scrolled
 - links between pages, pointed at the copy; pages are found by following them
+
+Before each page is saved, `clone-states.mjs` tries it out while the
+original's scripts are still running: it presses everything a visitor could
+press (menus, thumbnails, arrows, folders), hovers, lets self-running
+slideshows run, and scrolls, and records how each changes the page and how a
+visitor gets back. The page is then put back exactly as it was and saved, with
+what was recorded written into it; `clone-runtime.js` replays it in the copy.
+`--no-interact` leaves this out; `--interact-ms` and `--interact-clicks` set
+how long each page may be tried for.
 
 `clone-media.mjs` then downloads every picture and film the pages show into
 `dist/_portable/media/` (two sizes of each picture, films up to 150 MB) so
@@ -90,13 +115,41 @@ A phone gets the `_phone` page and everything else gets the desktop one. The
 preview does this by user agent; the published site does it with two rewrite
 rules in a generated `vercel.json`.
 
+### Hand-made sites: the live copy
+
+`importer/src/clone-live.mjs <url> --out <dir>` loads every page at both
+widths, presses and scrolls through it so everything it could ask for is
+asked for, and keeps every answer: the site's own files at their own paths,
+everything else (other hosts, addresses with queries, data requests) under
+`_portable/x/` with a manifest. `_portable/live.js`, loaded first on every
+page, sends each request the site's scripts make to the kept file, so the copy
+runs with nothing from the original host. Trackers and analytics are dropped.
+
+Because the site's scripts draw the page, changes cannot be written into the
+HTML. Words and pictures the artist changes go in `_portable/edits.json`,
+which `live.js` keeps applying as the page is drawn; looks go in
+`_portable/edits.css`. A live copy has no `_phone/` (the site is responsive by
+its own code), no `media.json` (it already holds every file), and is published
+as it is, with no rewrite rules. `live.json` records what was kept, which
+files are sizes of the same picture, and anything that could not be.
+
 ## Checking accuracy
 
 ```
 cd importer
 node src/clone-bench.mjs [--only a,b]     # copy every site in bench/sites.json
 node src/clone-audit.mjs [--pages 6]      # then compare whole pages
+node src/clone-interact.mjs [--only a,b]  # and compare behaviour
+node src/clone-interact.mjs --original <url> --copy <dist dir> --name x
 ```
+
+`clone-interact` opens the original and the copy side by side and does the
+same things to both: presses everything pressable (then Escape, ArrowRight and
+whatever appeared, such as a close button), hovers, scrolls with the wheel,
+and waits. It scores how often the copy did what the original did, and saves a
+side-by-side picture of every difference in `runs/interact/<site>/`. Run
+against the original itself (`--self`) it scores about 100%, so a difference
+is a real one.
 
 `clone-bench` copies each site into `runs/clone/<name>/` and scores the first
 screen of three pages against the original. `clone-audit` is stricter: for a
@@ -111,9 +164,14 @@ Portfolio.
 
 ## Known limits
 
-- **Publishing has not been run against Vercel.** The upload and deploy code
-  is written and the plan it would send can be read at
-  `/api/sites/<id>/plan`, but no token has been set on this machine.
+- **Interactions on builder sites are not all there yet.** Menus and
+  folders replay well; galleries whose pictures open over the page, and
+  slideshows, are being improved. `clone-interact` shows where each site stands.
+- **Live copies** cannot hold what the site asks its server for on demand
+  (search, forms, data nobody asked for while copying), and leave embedded
+  players (YouTube, Vimeo) pointing at their own hosts.
+- **Publishing** has been tried with one small site; large sites (hundreds of
+  MB, single films near 100 MB) have not been tried against Vercel's limits.
 - **Typefaces.** The copy keeps the fonts the original uses, including ones
   the platform licenses (Typekit, Cargo, Squarespace). Whether an artist may
   serve those from another host is a licensing question to settle before

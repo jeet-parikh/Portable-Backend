@@ -36,6 +36,10 @@ const safeId = (id) => (/^[a-z0-9][a-z0-9.-]{0,80}$/.test(id) && !id.includes('.
 const cloneDir = (id) => path.join(dataDir, id, 'clone');
 const distDir = (id) => path.join(cloneDir(id), 'dist');
 const isSite = (id) => exists(path.join(cloneDir(id), 'pages.json'));
+// Two kinds of copy. A "live" copy keeps the site's own scripts (hand-made sites, where the
+// behaviour lives in those scripts); a "static" copy is the finished page without them (sites
+// made on a builder). They are changed differently: see changeText and changePicture.
+const isLive = async (id) => (await readJson(path.join(cloneDir(id), 'pages.json'), {}))?.mode === 'live';
 const shotName = (key) => (key === '/' ? 'home' : key.slice(1).replace(/\//g, '--'));
 const readState = (id) => readJson(path.join(cloneDir(id), 'state.json'), {});
 const writeState = async (id, patch) => { const s = { ...(await readState(id)), ...patch }; await writeFile(path.join(cloneDir(id), 'state.json'), JSON.stringify(s, null, 1)); return s; };
@@ -80,19 +84,45 @@ function startImport(url) {
   const job = { id, url: u.href, status: 'importing', log: '', startedAt: Date.now(), done: 0, total: 0 };
   jobs.set(id, job);
   media.delete(id);
-  const child = spawn('node', [path.join(importer, 'clone.mjs'), u.href, '--out', path.join(dataDir, id)], { cwd: path.join(root, 'importer') });
-  const onData = (buf) => {
-    job.log = (job.log + buf.toString()).slice(-20000);
-    for (const m of buf.toString().matchAll(/\[(\d+)\/(\d+)\]/g)) { job.done = Number(m[1]); job.total = Math.max(job.total, Number(m[2])); }
-  };
-  child.stdout.on('data', onData);
-  child.stderr.on('data', onData);
-  child.on('close', async (code) => {
+  const out = path.join(dataDir, id);
+  const run = (file, args) => new Promise((resolve) => {
+    job.done = 0; job.total = 0;
+    const child = spawn('node', [path.join(importer, file), u.href, '--out', out, ...args], { cwd: path.join(root, 'importer') });
+    const onData = (buf) => {
+      job.log = (job.log + buf.toString()).slice(-20000);
+      for (const m of buf.toString().matchAll(/\[(\d+)\/(\d+)\]/g)) { job.done = Number(m[1]); job.total = Math.max(job.total, Number(m[2])); }
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    child.on('close', resolve);
+  });
+  (async () => {
+    // A site made on a builder (Squarespace, Cargo, Wix …) is copied as finished pages, with the
+    // builder's interactions captured and replayed. Anything else is hand-made: its own scripts
+    // are what make it behave as it does, so they are kept, with everything they load.
+    const { platformOf } = await import(path.join(importer, 'clone-live.mjs'));
+    const kind = await platformOf(u.href).catch(() => ({ platform: 'unknown' }));
+    job.platform = kind.platform;
+    let code = 1;
+    if (!kind.platform || kind.platform === 'wordpress') {
+      job.mode = 'live';
+      code = await run('clone-live.mjs', []);
+      // The live copy checks itself with the original out of reach. If it does not hold up
+      // (pages that will not load, things missing), the finished-page copy is the safer one.
+      if (code !== 0) {
+        job.log += `\n[live copy did not pass its check (exit ${code}); copying as finished pages instead]\n`;
+        await rm(path.join(out, 'clone'), { recursive: true, force: true }).catch(() => {});
+      }
+    }
+    if (code !== 0) { job.mode = 'static'; code = await run('clone.mjs', []); }
     job.seconds = Math.round((Date.now() - job.startedAt) / 100) / 10;
     if (code === 0) {
       await locked(id, () => commit(id, `Copied from ${u.host}`)).catch(() => {});
       job.status = 'ready';
-      saveMedia(id); // in the background: the artist is already looking at the copy
+      // A live copy already holds every file it uses; a static one fetches its pictures now,
+      // in the background, while the artist is already looking at the copy.
+      if (job.mode === 'live') { media.set(id, { status: 'done', done: 0, total: 0 }); await writeState(id, { mediaSaved: true }); }
+      else saveMedia(id);
       return;
     }
     job.status = 'failed';
@@ -100,11 +130,9 @@ function startImport(url) {
     const lines = job.log.trim().split('\n');
     const plain = lines.filter((l) => /^Could not load|is not open to visitors/.test(l)).at(-1);
     job.error = plain ? plain.replace(/^Could not load (\S+): .*?\. /, 'We couldn’t reach $1. ') : 'Something went wrong while copying the site. Try again; if it keeps happening, the site may be blocking automated visits.';
-  });
+  })().catch((e) => { job.status = 'failed'; job.error = 'Something went wrong while copying the site. Try again.'; job.log += String(e?.stack || e); });
   return id;
 }
-
-// Pictures and films are fetched after the copy is on screen, then the pages are pointed at the saved files.
 function saveMedia(id) {
   if (media.get(id)?.status === 'saving') return;
   const m = { status: 'saving', done: 0, total: 0 };
@@ -171,7 +199,43 @@ async function htmlFiles(id, pagePath, everywhere) {
 // A text change: the words of one piece of text, as they stand in the page, swapped for new ones.
 // `nth`/`of`: which of the identical pieces on the page was meant; when the page file agrees on
 // how many there are, only that one changes, otherwise all of them do.
-async function changeText(id, { page, old, text, nth, of, everywhere }) {
+// A live copy is drawn by the site's own scripts, so the words and pictures it shows cannot be
+// changed in the HTML (the scripts would draw the old ones again). Its changes are kept in
+// _portable/edits.json, which the copy's runtime keeps applying as the page is drawn.
+async function liveEdits(id, fn) {
+  const f = path.join(distDir(id), '_portable', 'edits.json');
+  const e = await readJson(f, null) || {};
+  e.text ||= []; e.images ||= [];
+  fn(e);
+  await writeFile(f, JSON.stringify(e, null, 1) + '\n');
+}
+async function changeText(id, args) {
+  if (await isLive(id)) {
+    const { page, old, text, everywhere } = args;
+    if (typeof old !== 'string' || typeof text !== 'string' || !old.trim()) throw new Error('Nothing to change.');
+    const o = old.trim(), n = text.trim().replace(/\s+/g, ' ');
+    // Short words that stand on most pages (menu, name, footer) change everywhere, as in a static copy.
+    let all = !!everywhere;
+    if (!all && o.length <= 40) {
+      const pages = await pagesOf(id);
+      let has = 0;
+      for (const p of pages) { const h = await readFile(path.join(distDir(id), p.path.replace(/^\/+/, ''), p.path.endsWith('.html') ? '' : 'index.html'), 'utf8').catch(() => ''); if (h.toLowerCase().includes(o.toLowerCase())) has++; }
+      if (pages.length >= 3 && has / pages.length >= 0.7) all = true;
+    }
+    const key = page ? decodeURIComponent(page).replace(/\/+$/, '') || '/' : '/';
+    await liveEdits(id, (e) => {
+      // A second change to the same words replaces the first rather than piling up.
+      e.text = e.text.filter((t) => !(t.new === o && (all ? !t.page : t.page === key)));
+      const was = e.text.find((t) => t.old === o && (all ? !t.page : t.page === key));
+      if (was) was.new = n; else e.text.push(all ? { old: o, new: n } : { old: o, new: n, page: key });
+    });
+    const short = (x) => (x.length > 40 ? x.slice(0, 40) + '…' : x);
+    await commit(id, `Text: “${short(o)}” → “${short(n)}”`);
+    return { files: 1, everywhere: all };
+  }
+  return changeTextStatic(id, args);
+}
+async function changeTextStatic(id, { page, old, text, nth, of, everywhere }) {
   if (typeof old !== 'string' || typeof text !== 'string' || !old.trim()) throw new Error('Nothing to change.');
   // Matched on the words alone: the same label often sits in the page twice (the menu, and the
   // phone menu) with different spacing around it, and each keeps its own spacing.
@@ -213,7 +277,34 @@ function pictureKey(src) {
   return last.replace(/\.\w{2,5}$/, '').length < 6 && segs.length > 1 ? `${segs.at(-2)}/${last}` : last;
 }
 // A picture change: every address of that picture, at any size, on every page, becomes the new file.
-async function changePicture(id, { src, data, name }) {
+async function changePicture(id, args) {
+  if (!(await isLive(id))) return changePictureStatic(id, args);
+  const { src, data, name } = args;
+  const m = /^data:(image\/(png|jpeg|webp|gif|avif|svg\+xml));base64,(.+)$/s.exec(data || '');
+  if (!src || !m) throw new Error('That file is not a picture we can use.');
+  const body = Buffer.from(m[3], 'base64');
+  if (body.length > 30e6) throw new Error('That picture is over 30 MB. Use a smaller one.');
+  const ext = { png: '.png', jpeg: '.jpg', webp: '.webp', gif: '.gif', avif: '.avif', 'svg+xml': '.svg' }[m[2]];
+  const file = `${createHash('sha1').update(body).digest('hex').slice(0, 14)}${ext}`;
+  await mkdir(path.join(distDir(id), '_portable', 'uploads'), { recursive: true });
+  await writeFile(path.join(distDir(id), '_portable', 'uploads', file), body);
+  const local = `/_portable/uploads/${file}`;
+  // The picture as the page showed it: its place in the copy, or the address the site asked for.
+  let at = src;
+  try { const u = new URL(src, 'http://x'); at = u.host === 'x' || /\.localhost(:\d+)?$/.test(u.host) ? u.pathname + u.search : u.href; } catch {}
+  // One picture is often several files (one per size); the record of the copy says which go together.
+  const live = await readJson(path.join(cloneDir(id), 'live.json'), {});
+  const plain = (x) => { try { return decodeURIComponent(x); } catch { return x; } };
+  const group = (live.images || []).find((g) => (g.files || []).some((f) => plain(f.path) === plain(at.split('?')[0]) || f.url === at || f.url === src));
+  const match = group ? group.key : at;
+  await liveEdits(id, (e) => {
+    e.images = e.images.filter((x) => x.match !== match && x.to !== src.replace(/^https?:\/\/[^/]+/, ''));
+    e.images.push({ match, to: local });
+  });
+  await commit(id, `Picture replaced${name ? `: ${String(name).slice(0, 60)}` : ''}`);
+  return { files: 1, src: local };
+}
+async function changePictureStatic(id, { src, data, name }) {
   const key = pictureKey(src);
   const m = /^data:(image\/(png|jpeg|webp|gif|avif|svg\+xml));base64,(.+)$/s.exec(data || '');
   if (!key || !m) throw new Error('That file is not a picture we can use.');
@@ -271,14 +362,38 @@ async function ensureEdits(id) {
   } catch { return false; }
 }
 
+// The instructions for a live copy, where the pages are drawn by the site's own scripts.
+function livePrompt({ pages, page, request, target }) {
+  return `You are changing an artist's portfolio website for them. This folder is the whole site: the site's own pages and scripts, kept as they were, with everything they load. The pages are drawn by the site's own JavaScript when they open, so the HTML files are only a starting point: changing words or pictures in them does not work, because the scripts draw the old ones again.
+
+The site has ${pages.length} pages: ${pages.slice(0, 40).map((p) => p.path).join(' ')}${pages.length > 40 ? ' …' : ''}
+
+The artist is looking at the page ${page || '/'} and asks:
+
+"${request.trim()}"
+${target?.html ? `\nThey pointed at this element on that page${target.label ? ` (${target.label})` : ''}:\n\n${String(target.html).slice(0, 3000)}\n` : ''}
+How to make changes here (these are the only two places to change anything):
+- How things look (colours, sizes, spacing, type, hiding something): add CSS rules to ./_portable/edits.css. Every page loads that file last. Write selectors that match only what was asked about (use classes and structure you can see in the element above or find with Grep in the HTML), and use !important where the site's own styles would otherwise win.
+- Words and pictures: edit ./_portable/edits.json, which is applied to the page as it is drawn. Its format:
+  { "text": [ { "old": "words as they are now", "new": "new words", "page": "/about" } ],
+    "images": [ { "match": "distinctive part of the picture's address", "to": "/path/of/new/picture.jpg" } ] }
+  "page" is the page's path ("/" for home); leave it out to change those words on every page. One entry per run of text (a sentence broken by a link is two entries). Keep any entries already there.
+- Do not edit the HTML or JavaScript files, and do not touch ./_portable/live.js or ./_portable/live-manifest.js.
+- Keep everything else exactly as it is: the artist expects nothing to change that they did not ask about.
+- If the request cannot be done with styles, words or pictures (new pages, new behaviour, a form backend, a shop), change nothing and say so plainly.
+- Do not run git. Do not create files outside this folder.
+
+When you are done, reply with one or two plain sentences for the artist saying what you changed, with no file names or code.`;
+}
 async function changeInWords(id, { request, page, target }) {
   if (!request?.trim()) throw new Error('Say what to change.');
   if (!(await modelAvailable())) throw new Error('Changing things in words needs model access. Sign the Claude CLI in on this machine (claude auth login), then try again.');
   const { runAgent } = await import(path.join(importer, 'llm.mjs'));
   const rel = path.join(decodeURIComponent(page || '/').replace(/^\/+/, ''), 'index.html');
   const pages = await pagesOf(id);
-  const hasEdits = await ensureEdits(id);
-  const prompt = `You are changing an artist's portfolio website for them. This folder is the whole site as static files: one index.html per page (the home page is ./index.html, the page at /about/ is ./about/index.html). The folder ./_phone/ holds a second copy of every page, as a phone is given it; a change almost always has to be made in both copies. Parts repeated on every page (the menu, the header, the footer) are repeated in every file, so a change to them has to be made in every page, in both copies. ./_portable/ holds stylesheets, fonts, pictures and a small script; ./_portable/runtime.js restores menus, slideshows and enlarging pictures and should be left alone unless the request is about those.
+  const live = await isLive(id);
+  const hasEdits = live ? true : await ensureEdits(id);
+  const prompt = live ? livePrompt({ pages, page, rel, request, target }) : `You are changing an artist's portfolio website for them. This folder is the whole site as static files: one index.html per page (the home page is ./index.html, the page at /about/ is ./about/index.html). The folder ./_phone/ holds a second copy of every page, as a phone is given it; a change almost always has to be made in both copies. Parts repeated on every page (the menu, the header, the footer) are repeated in every file, so a change to them has to be made in every page, in both copies. ./_portable/ holds stylesheets, fonts, pictures and a small script; ./_portable/runtime.js restores menus, slideshows and enlarging pictures and should be left alone unless the request is about those.
 
 The site has ${pages.length} pages: ${pages.slice(0, 40).map((p) => p.path).join(' ')}${pages.length > 40 ? ' …' : ''}
 
@@ -342,6 +457,14 @@ const changes = async (id) => (await standing(id)).map((c) => ({ what: c.what, a
 // choice never depends on whether the host looks for a file before or after applying its rules.
 async function publishPlan(id) {
   const dist = distDir(id);
+  if (await isLive(id)) {
+    // One responsive copy, served as it is: every address the pages ask for is a real file.
+    const files = [];
+    const walk = async (d) => { for (const e of await readdir(d, { withFileTypes: true })) { if (e.name === '.git' || e.name === 'vercel.json') continue; const p = path.join(d, e.name); if (e.isDirectory()) await walk(p); else files.push({ as: path.relative(dist, p).split(path.sep).join('/'), from: p }); } };
+    await walk(dist);
+    const config = { cleanUrls: false, headers: [{ source: '/_portable/x/(.*)', headers: [{ key: 'cache-control', value: 'public, max-age=31536000, immutable' }] }] };
+    return { files, config };
+  }
   const all = [];
   const walk = async (d) => { for (const e of await readdir(d, { withFileTypes: true })) { if (e.name === '.git' || e.name === 'vercel.json') continue; const p = path.join(d, e.name); if (e.isDirectory()) await walk(p); else all.push(p); } };
   await walk(dist);
@@ -414,7 +537,7 @@ const zipFolder = (id) => new Promise((resolve, reject) => {
 });
 
 // ---------- serving ----------
-const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.otf': 'font/otf', '.eot': 'application/vnd.ms-fontobject', '.webp': 'image/webp', '.avif': 'image/avif', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.mp3': 'audio/mpeg', '.ico': 'image/x-icon', '.zip': 'application/zip', '.pdf': 'application/pdf' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.otf': 'font/otf', '.eot': 'application/vnd.ms-fontobject', '.webp': 'image/webp', '.avif': 'image/avif', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.mp3': 'audio/mpeg', '.ico': 'image/x-icon', '.zip': 'application/zip', '.pdf': 'application/pdf', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.webmanifest': 'application/manifest+json', '.txt': 'text/plain; charset=utf-8', '.xml': 'application/xml', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json', '.map': 'application/json' };
 const send = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
 async function sendFile(req, res, base, rel, { inject } = {}) {
   let f = path.normalize(path.join(base, rel));
@@ -514,6 +637,7 @@ createServer(async (req, res) => {
       const { files } = await publishPlan(id);
       const seen = new Set(); let bytes = 0, largest = 0;
       for (const f of files) { if (seen.has(f.from)) continue; seen.add(f.from); const n = (await stat(f.from)).size; bytes += n; largest = Math.max(largest, n); }
+      if (await isLive(id)) return send(res, 200, { files: files.length, bytes, largest, pages: (await pagesOf(id)).length, phonePages: 0, mode: 'live', connected: !!process.env.VERCEL_TOKEN });
       return send(res, 200, { files: files.length, bytes, largest, pages: files.filter((f) => f.as.startsWith('_desk/') && f.as.endsWith('index.html')).length, phonePages: files.filter((f) => f.as.startsWith('_phone/') && f.as.endsWith('index.html')).length, connected: !!process.env.VERCEL_TOKEN });
     }
     if (what === 'site.zip') { const f = await zipFolder(id); res.setHeader('content-disposition', `attachment; filename="${id}.zip"`); return sendFile(req, res, path.dirname(f), 'site.zip'); }

@@ -149,14 +149,30 @@ async function apply() {
     return trimmed !== raw && map[trimmed] ? map[trimmed] + raw.slice(trimmed.length) + tail : m;
   });
   let changed = 0;
+  // Recorded viewers (text/pt-html) work out each picture's address from pieces of the original
+  // addresses (its id, its file name), so they keep the original ones. The page carries its own
+  // original → saved list (pt-media), and runtime.js points what it builds at the saved file.
+  const TEMPLATE = /<script type="(?:text\/pt-html"[^>]*|application\/json" id="pt-states")>[\s\S]*?<\/script>/g;
+  const MEDIA = /<script type="application\/json" id="pt-media">([\s\S]*?)<\/script>\n?/;
   for (const f of html) {
     const before = await readFile(f, 'utf8');
+    let own = {};
+    try { own = JSON.parse(before.match(MEDIA)?.[1] || '{}'); } catch {}
+    for (const m of before.replace(MEDIA, '').matchAll(/https?:\/\/[^\s"'()<>]+/g)) {
+      const raw = unamp(m[0]).replace(/(&quot;|&#39;|,)+$/, '');
+      if (map[raw]) own[raw] = map[raw];
+    }
+    const held = [];
     // A long list of sizes becomes the two that were saved.
-    let text = before.replace(SRCSET_ATTR, (m, v) => {
+    let text = before.replace(MEDIA, '').replace(TEMPLATE, (m) => `\u0000pt${held.push(m) - 1}\u0000`).replace(SRCSET_ATTR, (m, v) => {
       const kept = keepers(parseSrcset(unamp(v))).filter((k) => map[k.u]);
       return kept.length ? ` srcset="${kept.map((k) => [map[k.u], k.d].filter(Boolean).join(' ')).join(', ')}"` : m;
     });
-    text = swap(text, true);
+    text = swap(text, true).replace(/\u0000pt(\d+)\u0000/g, (m, i) => held[Number(i)]);
+    if (held.length && Object.keys(own).length) {
+      const list = `<script type="application/json" id="pt-media">${JSON.stringify(own).replace(/</g, '\\u003c')}</script>\n`;
+      text = text.includes('</body>') ? text.replace(/<\/body>(?![\s\S]*<\/body>)/, `${list}</body>`) : text + list;
+    }
     if (text !== before) { await writeFile(f, text); changed++; }
   }
   for (const f of css) {
