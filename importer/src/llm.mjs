@@ -2,6 +2,7 @@
 // Code CLI in headless mode; in production the same two functions would call
 // the Claude Agent SDK inside a per-job sandbox.
 import { spawn } from 'node:child_process';
+import { appendFileSync, readFileSync } from 'node:fs';
 
 function run(args, { input, cwd, onLine, timeoutMs } = {}) {
   return new Promise((resolve, reject) => {
@@ -42,14 +43,74 @@ async function extractJsonApi({ prompt, schema, system, model }) {
   const res = id === MODELS.sonnet
     ? await client.beta.messages.create({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
     : await client.messages.create(params);
+  // Billed even when the answer is unusable, so count it first.
+  const costUsd = costOf(res);
+  record(costUsd);
   if (res.stop_reason === 'refusal') throw new Error(`model declined: ${res.stop_details?.category ?? 'unknown'}`);
   if (res.stop_reason === 'max_tokens') throw new Error('model output was cut off');
   const text = res.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
-  return { data: JSON.parse(text), costUsd: 0 };
+  return { data: JSON.parse(text), costUsd };
+}
+
+// ---------- spend ----------
+// Dollars per million tokens: [input, output, cache read, 5-minute cache write].
+const PRICES = [
+  [/sonnet-5/, [2, 10, 0.10, 2.5]],
+  [/haiku-5/, [0.10, 0.50, 0.01, 0.125]],
+  [/opus-5/, [4, 20, 0.20, 5]],
+  [/fable-5-2/, [8, 40, 0.20, 10]],
+];
+// Unknown models are priced like the dearest one, so the cap errs on the safe side.
+const priceFor = (model = '') => (PRICES.find(([re]) => re.test(model)) ?? [null, [10, 50, 0.25, 12.5]])[1];
+function costOf(res) {
+  const u = res.usage ?? {};
+  // With server-side fallbacks each attempt is listed, and billed, separately.
+  const parts = Array.isArray(u.iterations) && u.iterations.length
+    ? u.iterations.map((it) => ({ ...it, model: it.model ?? res.model }))
+    : [{ ...u, model: res.model }];
+  let usd = 0;
+  for (const it of parts) {
+    let [inp, out, read, write] = priceFor(it.model);
+    const n = (k) => it[k] ?? 0;
+    // Haiku 5.5 charges five times as much above a 100K-token prompt.
+    if (/haiku-5/.test(it.model ?? '') && n('input_tokens') + n('cache_read_input_tokens') + n('cache_creation_input_tokens') > 100000) [inp, out, read, write] = [inp, out, read, write].map((x) => x * 5);
+    usd += (n('input_tokens') * inp + n('output_tokens') * out + n('cache_read_input_tokens') * read + n('cache_creation_input_tokens') * write) / 1e6;
+  }
+  return usd;
+}
+
+// One import runs as several processes, so its spend is kept as one line per
+// call in the file IMPORT_SPEND_FILE names; IMPORT_MAX_USD caps the total.
+let localSpend = 0;
+let held = 0; // likely cost of calls under way in this process
+export function spent() {
+  const f = process.env.IMPORT_SPEND_FILE;
+  if (!f) return localSpend;
+  try { return readFileSync(f, 'utf8').split('\n').reduce((a, l) => a + (Number(l) || 0), 0); } catch { return 0; }
+}
+function record(usd) {
+  localSpend += usd;
+  if (process.env.IMPORT_SPEND_FILE) appendFileSync(process.env.IMPORT_SPEND_FILE, `${usd.toFixed(6)}\n`);
+}
+export class SpendCapError extends Error {}
+function checkCap() {
+  const cap = Number(process.env.IMPORT_MAX_USD);
+  if (cap > 0 && spent() + held >= cap) throw new SpendCapError(`spend cap reached ($${spent().toFixed(2)} of $${cap.toFixed(2)})`);
 }
 
 /** One-shot structured extraction: prompt in, JSON matching `schema` out. No tools. */
 export async function extractJson({ prompt, schema, system, model = 'sonnet', timeoutMs = 180000 }) {
+  // Calls run several at once, so each holds its likely cost against the cap
+  // until its real cost is known.
+  checkCap();
+  const [inp, out] = priceFor(MODELS[model] || model);
+  const hold = ((prompt.length + system.length) / 3 * inp + 3000 * out) / 1e6;
+  held += hold;
+  try { return await callModel({ prompt, schema, system, model, timeoutMs }); }
+  finally { held -= hold; }
+}
+
+async function callModel({ prompt, schema, system, model, timeoutMs }) {
   if (hasApiKey()) return extractJsonApi({ prompt, schema, system, model });
   const out = await run([
     '-p', '--model', model, '--tools', '', '--strict-mcp-config',
@@ -58,6 +119,7 @@ export async function extractJson({ prompt, schema, system, model = 'sonnet', ti
   ], { input: prompt, timeoutMs });
   const res = JSON.parse(out);
   if (res.is_error) throw new Error(`model call failed: ${res.result}`);
+  record(res.total_cost_usd ?? 0);
   return { data: res.structured_output ?? JSON.parse(res.result), costUsd: res.total_cost_usd ?? 0 };
 }
 

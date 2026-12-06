@@ -21,7 +21,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { imageKey, slugify } from './dom.mjs';
-import { extractJson, hasApiKey } from './llm.mjs';
+import './netguard.mjs';
+import { extractJson, hasApiKey, spent } from './llm.mjs';
 import { ALL_SHOWN, PALETTE_COLORS, normalizeSite } from './portable-site.mjs';
 import { buildTheme, layoutTargets } from './theme.mjs';
 
@@ -479,6 +480,9 @@ if (main) {
     await rm(path.join(run, 'extract'), { recursive: true, force: true });
   }
   await rm(path.join(run, 'site'), { recursive: true, force: true });
+  // Model spend for this import, shared with the extract processes (see llm.mjs).
+  process.env.IMPORT_SPEND_FILE ||= path.join(run, 'spend.log');
+  if (!reuse) await rm(process.env.IMPORT_SPEND_FILE, { force: true });
   if (!reuse) await step('read every page', () => node('crawl.mjs', url, '--content-only', '--out', run));
   await step(useModel ? 'sort into projects and pages (model)' : 'sort into projects and pages', async () => {
     node('extract.mjs', run, '--stage', 'prepare', '--media', 'remote');
@@ -495,11 +499,20 @@ if (main) {
     return buildTheme(run);
   });
   const site = await step('convert to Portable', () => convert(theme));
-  await writeFile(path.join(out, 'timings.json'), JSON.stringify({ url, seconds: site.source.seconds, steps: timings }, null, 2));
+  // The site in its own look, for the artist to check before going on.
+  await step('draw the preview', async () => {
+    const { renderSite, lookCss } = await import('./look/render.mjs');
+    const { files } = renderSite(site, { mediaBase: '../media/', css: await lookCss() });
+    await rm(path.join(out, 'look'), { recursive: true, force: true });
+    await mkdir(path.join(out, 'look'), { recursive: true });
+    for (const [name, html] of Object.entries(files)) await writeFile(path.join(out, 'look', name), html);
+  });
+  await writeFile(path.join(out, 'timings.json'), JSON.stringify({ url, seconds: site.source.seconds, costUsd: Math.round(spent() * 10000) / 10000, steps: timings }, null, 2));
 
   const loose = site.works.filter((w) => !w.project).length;
   console.log(`\n${host}: ${site.projects.length} projects, ${site.works.length} works (${loose} on their own), ${site.sections.length} sections, ${site.pages.length} pages in ${site.source.seconds}s`);
   console.log(`  design: ${Object.entries(site.site.design).filter(([k]) => k !== 'bio').map(([k, v]) => `${k}=${v}`).join(' ')}`);
   for (const n of site.notes) console.log(`  note: ${n}`);
+  console.log(`  model spend: $${spent().toFixed(4)}${Number(process.env.IMPORT_MAX_USD) > 0 ? ` (cap $${Number(process.env.IMPORT_MAX_USD).toFixed(2)})` : ''}`);
   console.log(`  -> ${path.join(out, 'site.json')}`);
 }

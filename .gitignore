@@ -13,3 +13,6 @@ mockups/media/
 mockups/monica/
 mockups/quinn/
 mockups/*-portable.html
+
+# Import service data (importer/src/service.mjs)
+importer/data/

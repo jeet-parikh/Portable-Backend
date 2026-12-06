@@ -17,6 +17,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, rm, writeFile, access } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
+import './netguard.mjs';
 import { extractJson } from './llm.mjs';
 
 const run = path.resolve(process.argv[2] || '');

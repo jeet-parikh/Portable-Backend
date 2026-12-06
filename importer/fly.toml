@@ -1,0 +1,44 @@
+# Fly.io config for the import service. Not deployed yet. To deploy:
+#   fly launch --no-deploy --copy-config      (pick the app name and region)
+#   fly volumes create portable_imports --size 10
+#   fly secrets set SERVICE_TOKEN=... ANTHROPIC_API_KEY=... \
+#                   SUPABASE_URL=... SUPABASE_SERVICE_ROLE_KEY=...
+#   fly deploy
+app = "portable-import"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+  HOST = "0.0.0.0"
+  DATA_DIR = "/data/imports"
+  MAX_CONCURRENT = "2"
+  IMPORT_MAX_USD = "3"
+  IMPORT_TIMEOUT_MIN = "20"
+
+[mounts]
+  source = "portable_imports"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Imports run for minutes after the request that started them, so the
+  # machine must not be stopped when traffic goes quiet.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/health"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "20s"
+
+# Two Chromium imports at once need room.
+[[vm]]
+  size = "shared-cpu-2x"
+  memory = "4gb"

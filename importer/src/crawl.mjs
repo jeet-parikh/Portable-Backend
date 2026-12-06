@@ -16,6 +16,7 @@
 //
 // No model calls happen here; later stages read this folder.
 
+import './netguard.mjs';
 import { chromium } from 'playwright';
 import sharp from 'sharp';
 import { createHash } from 'node:crypto';
