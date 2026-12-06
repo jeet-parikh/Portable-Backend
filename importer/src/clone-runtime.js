@@ -45,6 +45,33 @@
 (() => {
   const deep = (root, fn) => { for (const el of root.querySelectorAll('*')) { fn(el); if (el.shadowRoot) deep(el.shadowRoot, fn); } };
 
+  // A Cargo 3 project copied open over the home page (an overlay): its Close, Escape, or a click on the dimmed page
+  // around it go back to what was under it, as on the original.
+  {
+    const ov = document.querySelector('.overlay-content.overlay-open');
+    if (ov && location.pathname !== '/') {
+      const out = () => { location.href = '/'; };
+      document.addEventListener('click', (e) => {
+        if (e.defaultPrevented || e.pt) return;
+        const t = e.target;
+        const close = t.closest?.('[id$="close" i], [class*="close" i], [aria-label*="close" i]') || (!t.childElementCount && /^\s*(close|×|✕)\s*$/i.test(t.textContent || ''));
+        const around = ov.classList.contains('is-content-clickout-overlay') && (t === ov || t.matches?.('.overlay-content > .page'));
+        if (close || around) { e.preventDefault(); out(); }
+      });
+      document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !e.defaultPrevented) out(); });
+    }
+  }
+
+  // "Copy email address …" buttons: the site's script put the address on the clipboard; so does the copy.
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest?.('button, [role=button]');
+    const say = b && [b.getAttribute('aria-label'), b.getAttribute('title'), b.textContent].filter(Boolean).join(' ');
+    if (!say || !/\bcopy\b/i.test(say)) return;
+    const what = say.match(/[\w.+-]+@[\w-]+(\.[\w-]+)+|https?:\/\/\S+/)?.[0];
+    if (!what || !navigator.clipboard) return;
+    navigator.clipboard.writeText(what).then(() => { b.animate([{ opacity: 0.4 }, { opacity: 1 }], { duration: 500 }); }).catch(() => {});
+  });
+
   // Elements that are links without being <a> (custom elements with an href).
   document.addEventListener('click', (e) => {
     if (e.defaultPrevented) return;
@@ -77,6 +104,16 @@
   // ---------- replay ----------
   let G = null;
   try { G = JSON.parse(document.getElementById('pt-states').textContent); } catch {}
+  // An <a> with nowhere to go and nothing recorded for it is a heading in a menu: no hand over it.
+  {
+    const used = new Set();
+    for (const t of G?.T || []) if (t[2]) used.add(String(t[2]));
+    for (const f of G?.F || []) { f.o.forEach((x) => used.add(x)); f.r.forEach((r) => used.add(String(r[1]))); }
+    for (const a of document.querySelectorAll('a:not([href]):not([data-action]):not([data-folder-id]):not([aria-controls]):not([role])')) {
+      const id = a.getAttribute('data-pt-id');
+      if ((!id || !used.has(id)) && getComputedStyle(a).cursor === 'pointer') a.style.cursor = 'default';
+    }
+  }
   const known = new Set(); // ids something is recorded for
   const tracked = new Set(); // elements whose scrolled look is recorded
   const covered = (e) => !!e.pt || e.composedPath().some((n) => n.nodeType === 1 && known.has(n.getAttribute('data-pt-id')));
@@ -282,6 +319,13 @@
         const n = t[0] === t[3] ? (best || !Object.keys(S[t[0]]).every((k) => cur[k] === S[t[0]][k]) ? 0 : 0.5) : fit(S[t[0]], S[t[3]]);
         if (n > score) { best = t; score = n; }
       }
+      // A press recorded as changing nothing the first time (the original needed two) goes straight on to its next.
+      if (best && best[0] !== best[3] && !best[4] && !diff(S[best[0]], S[best[3]]).length) {
+        const then = (by[on + '|' + id] || []).find((t) => t[0] === best[3] && t[3] !== best[3] && diff(S[t[0]], S[t[3]]).length);
+        if (then) best = then;
+      }
+      // A key that leads to another page leads there only if the copy has it (Cargo's arrows also step onto unlisted drafts).
+      if (best?.[4]?.h && on.startsWith('key:')) { const h = best[4].h; fetch(h, { method: 'HEAD' }).then((r) => { if (r.ok) location.href = h; }).catch(() => {}); return true; }
       if (best) { if (best[4]?.h) { location.href = best[4].h; return true; } if (best[4]?.y != null) (best[4].b && node(best[4].b) || window).scrollTo({ top: best[4].y, behavior: 'smooth' }); if (best[0] !== best[3]) go(S[best[0]], S[best[3]], G.mid?.[best[3]]); return true; }
       // No such press was recorded from here: is it one of a family?
       for (let fi = 0; fi < F.length; fi++) {
@@ -298,8 +342,38 @@
           if (next) { go(here[1], next[1]); return true; }
         }
       }
+      // Pressed from a state it was never pressed from (one folder of several, opened first):
+      // what it did then, as far as that changes anything now, rather than nothing at all.
+      const near = nearest(on, id);
+      if (near) { go(S[near[0]], S[near[3]], G.mid?.[near[3]]); return true; }
       return false;
     };
+    function nearest(on, id) {
+      if (!/^click/.test(on)) return null;
+      let pick = null, size = Infinity;
+      for (const t of by[on + '|' + id] || []) {
+        if (t[0] === t[3] || t[4]?.h) continue;
+        const ks = diff(S[t[0]], S[t[3]]);
+        if (ks.length < size && ks.some((k) => cur[k] !== S[t[3]][k])) { pick = t; size = ks.length; }
+      }
+      return pick;
+    }
+    // A hand shows only over what will answer: pressed on the original to no effect, or nothing
+    // recorded and no link, it is a label, and looks like one.
+    const answers = (id) => ['click', 'click<', 'click>', 'clickself'].some((on) => (by[on + '|' + id] || []).length) || F.some((f) => f.o.includes(id) || f.r.some((r) => String(r[1]) === id));
+    for (const id of G.N || []) { const el = node(id); if (el && !el.closest?.('a[href], button, label, summary, [data-pt-link]') && !answers(id)) el.style.cursor = 'default'; }
+    // Something recorded is standing over the page as it came (a viewer, a menu, a panel).
+    const isOpen = () => Object.keys(cur).some((k) => /^[ftr]/.test(k) && cur[k] !== undefined);
+    const CLOSE = /(^|[\s_-])(close|closer|dismiss|exit|cancel)([\s_-]|$)|close-button|btn-close|icon-close|lightbox-close/i;
+    const closeLike = (n) => {
+      if (n === document.body || n === document.documentElement) return false;
+      const words = [n.getAttribute('aria-label'), n.getAttribute('title'), n.getAttribute('class')?.baseVal ?? n.getAttribute('class'), n.id, n.getAttribute('data-action')].filter(Boolean).join(' ');
+      if (CLOSE.test(words)) return true;
+      const t = (n.childElementCount ? '' : n.textContent || '').trim();
+      return /^(×|✕|✖|x|close)$/i.test(t);
+    };
+    // Back the way that was recorded, else as the page came.
+    const shut = () => { if (!fire('key:Escape', 0)) reset(); };
     // Things that move by themselves.
     let clock = null;
     const arm = () => {
@@ -328,8 +402,15 @@
         // A real link on the way up is what was pressed; nothing further out answers for it.
         if ((n.tagName === 'A' && /^[^#]/.test(n.getAttribute('href') || '') ) || n.hasAttribute('data-pt-link')) return;
       }
+      // Nothing recorded answers it. A close button on something put over the page still closes it:
+      // the original may have been closed another way while it was tried out (its background, Escape).
+      if (isOpen() && path.some((n) => n.nodeType === 1 && closeLike(n))) { e.preventDefault(); e.pt = 1; shut(); }
     }));
-    document.addEventListener('keydown', safely((e) => { if (!e.defaultPrevented && /^(Escape|ArrowRight|ArrowLeft)$/.test(e.key) && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName || '') && fire('key:' + e.key, 0)) e.pt = 1; }));
+    document.addEventListener('keydown', safely((e) => {
+      if (e.defaultPrevented || !/^(Escape|ArrowRight|ArrowLeft)$/.test(e.key) || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName || '')) return;
+      if (fire('key:' + e.key, 0)) e.pt = 1;
+      else if (e.key === 'Escape' && isOpen()) { e.pt = 1; shut(); }
+    }));
     let over = [];
     const hover = safely((e) => {
       const now = e.type === 'mouseleave' ? [] : e.composedPath().filter((n) => n.nodeType === 1 && known.has(n.getAttribute('data-pt-id'))).map((n) => n.getAttribute('data-pt-id'));

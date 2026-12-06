@@ -253,6 +253,16 @@ async function serialise({ host, notPage }) {
     const style = el.getAttribute('style');
     if (style && style.includes('url(')) el.setAttribute('style', cssUrls(style, location.href));
   };
+  // Links a visitor can reach: ones on show, and ones in a menu that opens (a folder, a burger).
+  // Others (left over in the builder, hidden, drafts) are kept as they are but not followed.
+  const reachable = new WeakSet();
+  const MENU = 'nav, header, [role="navigation"], [role="menu"], [class*="menu" i], [class*="nav" i], [class*="folder" i], [class*="dropdown" i]';
+  for (const root of roots) for (const a of root.querySelectorAll('a[href], [href][data-pt-link], media-item[href]')) {
+    const s = getComputedStyle(a);
+    let inMenu = false;
+    for (let n = a; n && !inMenu; n = n.parentNode || n.host) if (n.nodeType === 1 && n.matches(MENU)) inMenu = true;
+    if (inMenu || (a.getClientRects().length && s.visibility !== 'hidden')) reachable.add(a);
+  }
   for (const root of roots) {
     for (const el of root.querySelectorAll(DROP)) el.remove();
     for (const el of root.querySelectorAll('*')) tidyEl(el, true);
@@ -273,7 +283,7 @@ async function serialise({ host, notPage }) {
   const root = document.documentElement;
   const attrs = [...root.attributes].map((a) => ` ${a.name}="${a.value.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`).join('');
   const inner = root.getHTML ? root.getHTML({ serializableShadowRoots: true, shadowRoots }) : root.innerHTML;
-  const found = [...new Set([...roots.flatMap((r) => [...r.querySelectorAll('a[href], [data-pt-link]')].map((a) => a.getAttribute('href'))), ...(packed?.links || []).map((l) => l[0])])];
+  const found = [...new Set([...roots.flatMap((r) => [...r.querySelectorAll('a[href], [data-pt-link]')].filter((a) => reachable.has(a)).map((a) => a.getAttribute('href'))), ...(packed?.links || []).map((l) => l[0])])];
   const names = {};
   for (const r of roots) for (const a of r.querySelectorAll('a[href], [data-pt-link]')) {
     const t = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim();
@@ -377,15 +387,18 @@ async function scrollStates(page, deep = false) {
     return box ? box.scrollHeight - box.clientHeight : whole;
   }, interact);
   if (tall < 450) return;
-  const go = (y) => page.evaluate((yy) => (window.__ptBox ? window.__ptBox.scrollTo(0, yy) : window.scrollTo(0, yy)), y);
+  // Each stop is one call: scroll there at once (a box may glide smoothly by its own style), wait, and
+  // note every element's classes and style. A busy page answers each call slowly, so fewer calls is quicker.
   // Class names reveal() took off (the site's "not yet scrolled to") are left out: the copy shows those things for good.
-  const snap = () => page.evaluate(() => {
+  const at = (y, wait) => page.evaluate(async ([yy, w]) => {
+    if (yy != null) (window.__ptBox || window).scrollTo({ top: yy, behavior: 'instant' });
+    if (w) await new Promise((r) => setTimeout(r, w));
     window.__ptEls = window.__ptEls || [document.documentElement, ...document.querySelectorAll('body, body *')].slice(0, 6000);
     const hid = new Set((window.__ptHiders || []).map(([c]) => c));
     const cls = (el) => { const c = el.getAttribute('class') || ''; return hid.size ? c.split(/\s+/).filter((w) => w && !hid.has(w)).join(' ') : c; };
     return window.__ptEls.map((el) => [cls(el), el.getAttribute('style') || '']);
-  });
-  const top = await snap();
+  }, [y, wait]);
+  const top = await at(null, 0);
   const changed = new Map();
   // Further down as well when the page is to be replayed: a header that hides, a bar that fills, things that drift.
   const stops = [[30, 5], [400, 120]];
@@ -393,15 +406,11 @@ async function scrollStates(page, deep = false) {
   const seen = [];
   for (const [y, from] of stops) {
     if (y > tall + 200) break;
-    await go(y);
-    await page.waitForTimeout(280);
-    const now = await snap();
+    const now = await at(y, 280);
     seen.push({ y, from, now });
     if (!deep && y <= 400 && !(await page.evaluate(() => !!window.__ptBox))) now.forEach((c, i) => { if (c[0] !== top[i][0] && !changed.has(i)) changed.set(i, { cls: c[0], from }); });
   }
-  await go(0);
-  await page.waitForTimeout(320);
-  const back = await snap();
+  const back = await at(0, 320);
   // Only what goes back to how it was at the top is a scrolled look; the rest simply happened once.
   const keep = [...changed].filter(([i]) => back[i][0] === top[i][0]).slice(0, 40).map(([i, v]) => ({ i, ...v }));
   // The fuller record (every stop, styles too), for clone-states.mjs to save.
@@ -540,6 +549,28 @@ async function wholeShot(page, file, h, view) {
 const spent = { copying: 0, trying: 0 }; // milliseconds, over all pages so far
 const memo = new Map(); // what kinds of thing did nothing on earlier pages
 // `phone`: the same page as a phone is given it, kept beside the desktop copy under _phone/.
+// Cargo 2 draws a set (a page holding other pages) one way when its address is opened and
+// another when a visitor reaches it from inside the site: opened, it runs every page in it one
+// after another; reached by a link, it shows their thumbnails. Visitors of the copy reach it by
+// its links, so it is copied as they would see it, by going out and back in through Cargo's router.
+async function asVisited(page) {
+  const out = await page.evaluate(async () => {
+    const H = window.Backbone?.history;
+    if (!window.Cargo || !H || !document.querySelector('[data-container="set"]')) return false;
+    const here = H.fragment;
+    // Out to another page of the site (its home when there is no link to one), then back.
+    const away = [...document.querySelectorAll('a[rel="history"]')].map((a) => a.getAttribute('href')).find((h) => h && h !== here && !/^(https?:|mailto:|#)/.test(h)) ?? (here ? '' : null);
+    if (away == null) return false;
+    H.navigate(away, { trigger: true });
+    await new Promise((r) => setTimeout(r, 1500));
+    H.navigate(here, { trigger: true });
+    return here;
+  }).catch(() => false);
+  if (out === false) return;
+  await page.waitForTimeout(2500);
+  await page.evaluate(() => scrollTo(0, 0)).catch(() => {});
+}
+
 async function copyPage(context, url, key, phone = false, whole = false, tryOut = interact) {
   const page = await context.newPage();
   const t0 = Date.now();
@@ -548,6 +579,7 @@ async function copyPage(context, url, key, phone = false, whole = false, tryOut 
     const type = res?.headers()['content-type'] || '';
     if (type && !/html/i.test(type)) return { key, url, skipped: type };
     if (res && res.status() >= 400) return { key, url, skipped: `status ${res.status()}` };
+    await asVisited(page);
     await settle(page);
     if (process.env.PT_DEBUG) console.log('settled', key, phone ? 'phone' : 'desk', Date.now() - t0);
     // The page as it stands, before it is tidied: the reference the copy is checked against.
@@ -622,16 +654,16 @@ await writeFile(path.join(dist, '_portable', 'edits.css'), '/* Changes to the lo
 
 const browser = await chromium.launch();
 const context = await browser.newContext({ viewport: VIEW, deviceScaleFactor: 1, userAgent: UA });
-await context.route('**/*', (route) => (NOISE.test(route.request().url()) ? route.abort() : route.continue()));
+await context.route('**/*', (route) => (NOISE.test(route.request().url()) ? route.abort() : route.continue()).catch(() => {}));
 // A second visitor, on a phone. Many sites hand a phone a different page, or lay it out by script,
 // so the desktop copy squeezed narrow is not what a phone visitor saw.
 const withPhone = !args.includes('--no-phone');
 const phoneContext = withPhone ? await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, userAgent: UA_PHONE }) : null;
 if (interact) for (const c of [context, phoneContext]) if (c) await c.addInitScript(timersLib);
-if (phoneContext) await phoneContext.route('**/*', (route) => (NOISE.test(route.request().url()) ? route.abort() : route.continue()));
+if (phoneContext) await phoneContext.route('**/*', (route) => (NOISE.test(route.request().url()) ? route.abort() : route.continue()).catch(() => {}));
 // Both copies of one page, taken side by side. The desktop one decides whether the page counts.
-async function copyBoth(url, key, whole = false) {
-  const [desk, ph] = await Promise.all([copyPage(context, url, key, false, whole), phoneContext ? copyPage(phoneContext, url, key, true, whole) : null]);
+async function copyBoth(url, key, whole = false, tryOut = interact) {
+  const [desk, ph] = await Promise.all([copyPage(context, url, key, false, whole, tryOut), phoneContext ? copyPage(phoneContext, url, key, true, whole, tryOut) : null]);
   if (ph?.bytes && desk.bytes) { desk.phone = true; desk.fonts = [...new Set([...(desk.fonts || []), ...(ph.fonts || [])])]; }
   // What trying the page out found, at each width: how much there was to press and how much of it the copy now does.
   if (desk.interact || ph?.interact) { desk.interact = { desk: desk.interact || null, phone: ph?.interact || null }; if (ph?.links && desk.links) desk.links = [...new Set([...desk.links, ...ph.links.filter((l) => /^https?:/.test(l))])]; }
@@ -657,6 +689,16 @@ const listed = () => pages.map(({ links, fonts, names, orig, ...p }) => ({ ...p,
 // While the copy is still going, what there is so far: the first pages can be looked at already.
 let noting = Promise.resolve();
 const notePartial = () => { noting = noting.then(() => writeFile(path.join(out, 'pages.partial.json'), JSON.stringify({ url: start.href, host, partial: true, found: Math.min(queue.length, maxPages), pages: listed() }))).catch(() => {}); };
+// A page is copied within a time limit. Too slow to try out (a very long page, a busy machine, a page
+// whose own script spins): copied as it stands instead of left out, so it and the pages only it links to are still there.
+const LIMIT = 75000 + (interact ? interactMs + 15000 : 0);
+async function copyWithin(key, whole) {
+  let timer;
+  const within = (job, ms) => Promise.race([job, new Promise((res) => { timer = setTimeout(() => res({ key, url: urlOf.get(key), error: 'timed out' }), ms); })]).finally(() => clearTimeout(timer));
+  let r = await within(copyBoth(urlOf.get(key), key, whole), LIMIT);
+  if (r.error === 'timed out' && interact) { console.log(`  ${key} too slow to try out; copying it as it stands`); r = await within(copyBoth(urlOf.get(key), key, whole, false), 75000); }
+  return r;
+}
 async function worker() {
   for (;;) {
     if (cursor >= queue.length || cursor >= maxPages) { if (!active) return; await new Promise((r) => setTimeout(r, 100)); continue; }
@@ -664,9 +706,7 @@ async function worker() {
     const key = queue[cursor++];
     active++;
     try {
-      let timer;
-      const r = await Promise.race([copyBoth(urlOf.get(key), key, whole), new Promise((res) => { timer = setTimeout(() => res({ key, url: urlOf.get(key), error: 'timed out' }), 75000 + (interact ? interactMs + 15000 : 0)); })]);
-      clearTimeout(timer);
+      const r = await copyWithin(key, whole);
       pages.push(r);
       if (r.links) enqueue(r.links, r.url, r.names, r.orig);
       notePartial();
@@ -676,11 +716,11 @@ async function worker() {
 }
 // The first page alone, since every other address comes from it.
 {
-  let first = await copyBoth(urlOf.get('/'), '/', true);
+  let first = await copyWithin('/', true);
   // A refusal (the site answering "too many visits", or with something that is not a page) is a failure too.
   const refused = (r) => { if (r.skipped && !r.error) r.error = /^status/.test(r.skipped) ? `the site answered with ${r.skipped}` : 'the address is not a web page'; return r; };
   refused(first);
-  if (first.error) { console.log(`  first page failed (${first.error}), trying again`); await new Promise((r) => setTimeout(r, 4000)); first = refused(await copyBoth(urlOf.get('/'), '/', true)); }
+  if (first.error) { console.log(`  first page failed (${first.error}), trying again`); await new Promise((r) => setTimeout(r, 4000)); first = refused(await copyWithin('/', true)); }
   if (first.error) { console.error(`Could not load ${start.href}: ${first.error}. The site may be down or limiting visits; try again in a few minutes.`); process.exit(2); }
   cursor = 1;
   pages.push(first);

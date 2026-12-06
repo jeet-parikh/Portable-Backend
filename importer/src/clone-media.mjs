@@ -18,6 +18,7 @@
 import { readFile, writeFile, readdir, mkdir, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import sharp from 'sharp';
 
 const args = process.argv.slice(2);
 const cloneDir = path.resolve(args.find((a) => !a.startsWith('--')) || '');
@@ -117,8 +118,10 @@ async function fetchAll() {
       if (/text\/html|application\/json/.test(type)) throw new Error('not a media file');
       const len = Number(res.headers.get('content-length') || 0);
       if (len > 150e6) throw new Error('too large');
-      const body = Buffer.from(await res.arrayBuffer());
+      let body = Buffer.from(await res.arrayBuffer());
       if (body.length > 150e6 || body.length < 20) throw new Error('unusable size');
+      // A camera original (7000px, 20MB) shows no better than 2600px on any screen: kept at that.
+      if (/^image\/(jpeg|png|webp)$/.test(type) && body.length > 900e3) body = await fit(body, type);
       const ext = EXT[type] || (new URL(u).pathname.match(/\.(jpe?g|png|webp|avif|gif|svg|ico|mp4|webm|mov|mp3|m4a|wav|pdf)$/i)?.[0].toLowerCase()) || (type.startsWith('image/') ? '.img' : '.bin');
       // Named for what is in it, so one picture reached by two addresses is held once.
       const name = createHash('sha1').update(body).digest('hex').slice(0, 16) + ext;
@@ -132,6 +135,18 @@ async function fetchAll() {
   await Promise.all(Array.from({ length: 8 }, async () => { while (i < todo.length) await one(todo[i++]); }));
   await writeFile(mapFile, JSON.stringify(map));
   console.log(`saved ${total - failed} of ${total} (${(bytes / 1e6).toFixed(1)} MB)${failed ? `, ${failed} left where they are` : ''}`);
+}
+
+const LONG = 2600;
+async function fit(body, type) {
+  try {
+    const img = sharp(body, { failOn: 'none' });
+    const m = await img.metadata();
+    if (!m.width || Math.max(m.width, m.height) <= LONG) return body;
+    const out = await img.rotate().resize({ width: LONG, height: LONG, fit: 'inside', withoutEnlargement: true })
+      [type === 'image/png' ? 'png' : type === 'image/webp' ? 'webp' : 'jpeg']({ quality: 86, ...(type === 'image/jpeg' ? { mozjpeg: true } : {}) }).toBuffer();
+    return out.length < body.length ? out : body;
+  } catch { return body; }
 }
 
 async function apply() {

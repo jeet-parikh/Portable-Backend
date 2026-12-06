@@ -6,7 +6,6 @@ that looks the same, can be changed, and can be published somewhere else.
 ```
 app/        the web app: paste a link, check the copy, change it, publish
 importer/   the copier and its checks (Node, Playwright, sharp)
-starter/    the earlier template approach (kept, not used by the app)
 ```
 
 ## Run it
@@ -73,6 +72,12 @@ a visitor (menus that open, slideshows, things that change on scroll).
 
 Things it takes care of along the way:
 
+- only links a visitor can reach are followed: hidden draft pages that the
+  builder still lists in its markup are left out
+- a Cargo 2 page is copied as a visitor arriving from another page sees it
+  (Cargo shows a set as a grid of thumbnails that way, and as a long feed when
+  its address is opened directly)
+
 - pictures that only load when scrolled to, and sites that unload them again
 - content that fades or slides in on scroll (it is shown, not left hidden)
 - custom elements with shadow trees (Cargo 3), whose repeated styles are
@@ -86,12 +91,25 @@ press (menus, thumbnails, arrows, folders), hovers, lets self-running
 slideshows run, and scrolls, and records how each changes the page and how a
 visitor gets back. The page is then put back exactly as it was and saved, with
 what was recorded written into it; `clone-runtime.js` replays it in the copy.
+
+The runtime also makes sure nothing in the copy is dead:
+
+- something that shows a hand but was never seen to do anything shows the
+  plain arrow instead
+- a press with no recording of its own, from the state the page is in, does
+  the nearest thing recorded for it
+- anything that opened can be closed: a close button (×, "close") or Escape
+  puts the page back even where only a click on the background was recorded
 `--no-interact` leaves this out; `--interact-ms` and `--interact-clicks` set
 how long each page may be tried for.
 
 `clone-media.mjs` then downloads every picture and film the pages show into
 `dist/_portable/media/` (two sizes of each picture, films up to 150 MB) so
-the copy no longer leans on the original host. The app runs this in the
+the copy no longer leans on the original host. Camera originals are brought
+down to 2600px on the long side, which no screen shows better (a 22 MB Cargo
+original becomes about 1.5 MB). The recorded states and fragments keep the
+original addresses; a `pt-media` map on each page lets the runtime swap them
+for the saved files as they are shown. The app runs this in the
 background while the artist is checking the copy.
 
 What comes out:
@@ -133,7 +151,20 @@ its own code), no `media.json` (it already holds every file), and is published
 as it is, with no rewrite rules. `live.json` records what was kept, which
 files are sizes of the same picture, and anything that could not be.
 
-## Checking accuracy
+## Checking a copy
+
+```
+cd importer
+node src/clone-deadcheck.mjs http://<host>.localhost:4500 [--limit 60] [--pages a,b]
+```
+
+`clone-deadcheck` looks at the copy alone, at desktop and phone width, the way
+a visitor would. It reports links to pages that are not there, pictures that
+do not load, anything that looks pressable and does nothing, close buttons
+that do not close, things that open and cannot be shut, and script errors. It
+exits with 2 when it finds anything.
+
+## Checking accuracy against the original
 
 ```
 cd importer
@@ -167,6 +198,10 @@ Portfolio.
 - **Interactions on builder sites are not all there yet.** Menus and
   folders replay well; galleries whose pictures open over the page, and
   slideshows, are being improved. `clone-interact` shows where each site stands.
+- **Very long pages run out of time.** Trying a page out has a time limit,
+  and on a page tens of thousands of pixels tall it is used up before every
+  control is pressed: monicamueller.ch's own filter bar (Gallery/List, columns,
+  categories) is not recorded. Close buttons and Escape still work there.
 - **Live copies** cannot hold what the site asks its server for on demand
   (search, forms, data nobody asked for while copying), and leave embedded
   players (YouTube, Vimeo) pointing at their own hosts.
@@ -181,21 +216,15 @@ Portfolio.
   are the same.
 - **Sites that turn automated browsers away** cannot be copied.
 - **Size.** Picture-heavy sites are large once the media is saved (hundreds
-  of MB for 50 to 60 pages).
-- **Speed.** Most sites copy in one to two minutes; a 60-page Cargo 3 site
-  with long pages takes several.
+  of MB for 50 to 60 pages), and each site's history keeps every version.
+- **Speed.** Most sites copy in one to two minutes; a 60-page site with long
+  pages takes several. Trying each page out is most of that time.
+- **Cargo text size.** Cargo sets the page's base text size by script from the
+  screen's pixel density; the copy keeps the size seen while copying (a Retina
+  screen), so on a plain monitor text is about 12% larger than the original.
 - **Movement.** Pages with a running clock, an animated background or a
   slideshow that advances by itself will not match the original at any given
   moment, and score lower in the audit for that reason.
-
-## The earlier approach
-
-`importer/src/import.mjs` and the stages beside it (`crawl`, `extract`,
-`rebuild`, `compare`, `theme`) read a site's content into `content/site.json`
-and rebuilt it on the Astro template in `starter/`. It was put aside because a
-template could not match arbitrary sites closely enough. The code still runs
-(`node src/import.mjs https://site.example --serve`) but the app does not use
-it.
 
 ## Model access
 

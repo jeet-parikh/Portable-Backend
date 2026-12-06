@@ -1248,7 +1248,9 @@ export async function explore(page, { phone = false, ms = 25000, clicks = 45, ke
       if (!ok() || lost || (cur !== C(home) && !(await goto(home)))) break;
       const r = await perform({ on });
       if (r.fail) continue;
-      if (r.nav) { rec(r.from, on, 0, r.from, { h: r.nav }); keyNav[on] = r.nav; any = true; say('key leads to', r.nav); continue; }
+      // Where a key leads is recorded, but not copied for that alone: on some builders the arrows step
+      // through every page, unlisted drafts too. A page a visitor can see a link to is copied anyway.
+      if (r.nav) { const j = links.lastIndexOf(r.nav); if (j >= 0) links.splice(j, 1); rec(r.from, on, 0, r.from, { h: r.nav }); keyNav[on] = r.nav; any = true; say('key leads to', r.nav); continue; }
       if (r.to !== r.from) { rec(r.from, on, 0, r.to); any = true; }
     }
     memo.set('keys', any ? -99 : (memo.get('keys') || 0) + 1);
@@ -1300,7 +1302,8 @@ export async function explore(page, { phone = false, ms = 25000, clicks = 45, ke
     if (tries >= 2 || !ok()) {
       // The page as it came, and no way back to it found: it is put back as it was written down
       // (the page's script may think otherwise, but what is pressed next starts from what is seen).
-      if (want === 0 && tries >= 2 && !lost) { await page.evaluate(() => { window.__ptx.restore(); window.__ptx.guard = true; }).catch(() => {}); await page.waitForTimeout(150); await sync(); say('    put back as it came:', cur); return cur === 0; }
+      // Read as it stands, not synced: the put-back is no late effect of the last press.
+      if (want === 0 && tries >= 2 && !lost) { putBack.add(cur); await page.evaluate(() => { window.scrollTo(0, 0); window.__ptx.restore(); window.__ptx.guard = true; }).catch(() => {}); await page.waitForTimeout(250); await page.evaluate(() => { window.__ptx.restore(); window.__ptx.guard = true; }).catch(() => {}); await page.waitForTimeout(100); took(await page.evaluate(() => window.__ptx.now())); say('    put back as it came:', cur); return cur === 0; }
       return false;
     }
     // No known way: rest the mouse, then the key that shuts most things.
@@ -1321,8 +1324,9 @@ export async function explore(page, { phone = false, ms = 25000, clicks = 45, ke
   const look = async () => { try { const b = await page.screenshot({ type: 'jpeg', quality: 60, scale: 'css', timeout: 4000 }); return await sharp(b).resize(240).greyscale().raw().toBuffer(); } catch { return null; } };
   const sameLook = (a, b) => { if (!a || !b || a.length !== b.length) return false; let far = 0, d = 0; for (let i = 0; i < a.length; i++) { const v = Math.abs(a[i] - b[i]); d += v; if (v > 28) far++; } return far / a.length < 0.003 && d / a.length < 2; };
   // Landed somewhere that looks just like `want`: count it as `want`.
+  const putBack = new Set(); // states the page was forced out of by putting it back: their look no longer says what they are
   const asLooks = async (r, want, lk) => {
-    if (!lk || r.to === C(want)) return;
+    if (!lk || r.to === C(want) || putBack.has(C(r.to))) return;
     if (!sameLook(await look(), lk)) return;
     const m = await page.evaluate(([f, x]) => window.__ptx.merge(f, x), [want, r.to]).catch(() => null);
     if (m) { took(m); r.to = cur; say('  looks like', want, '-> merged'); }
