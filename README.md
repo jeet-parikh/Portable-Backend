@@ -1,12 +1,67 @@
 # Portable backend
 
-Paste the address of an existing portfolio site and get back a copy of it
-that looks the same, can be changed, and can be published somewhere else.
+Paste the address of an existing portfolio site and get back the artist's
+work in Portable's own format: projects, works, captions, pages and a design,
+ready for the portable-web apps (web and mobile) to show and edit.
 
 ```
-app/        the web app: paste a link, check the copy, change it, publish
-importer/   the copier and its checks (Node, Playwright, sharp)
+app/        a local test app for the copier: paste a link, check, change, publish
+importer/   the importer (Node, Playwright, sharp)
 ```
+
+## Importing into Portable's format
+
+```
+cd importer && npm run import -- https://artist.example [--out DIR] [--no-model]
+```
+
+Writes `runs/<host>/portable/site.json` and `runs/<host>/portable/media/`.
+Takes 20–40 seconds for a typical builder site.
+
+1. **Read** (`crawl.mjs --content-only`): every page once, text and picture
+   addresses only. Pictures are answered with a one-pixel stand-in so nothing
+   heavy is downloaded.
+2. **Structure** (`extract.mjs`): sort pages into projects, text pages and
+   the index order. A layout-only draft always runs; a model then reads the
+   text to fix titles, sections and pages when one is available.
+3. **Measure** (`crawl.mjs --layout`, `theme.mjs`): load a few pages with
+   real pictures and fonts to read colours, type, columns and captions.
+4. **Convert** (`portable.mjs`): into the format below. Menu headings become
+   sections, folder landing pages that repeat a project are dropped, a page
+   with one picture becomes a single work, captions are split into title,
+   year, size and material, and pictures are saved at up to 2000px (webp).
+
+### The format
+
+`importer/src/portable-site.mjs` defines it and checks every import
+(`normalizeSite`). Works and the design are the mobile app's own model
+(`portable-web/mobile/src/data/types.ts`, `design.ts`) so they drop straight
+in; on top of that:
+
+| Field | What it is |
+|---|---|
+| `projects` | A series, exhibition or commission with its own page: title, year, section, statement, details, cover, and its works in order |
+| `works[].project` | The project a work belongs to, or null for a work on its own |
+| `works[].caption` | The original caption, kept whole beside the split fields |
+| `sections` | Categories from the original menu ("Painting", "Print") |
+| `pages` | About, CV, Contact as blocks of text and links |
+| `links` | Email and other sites (Instagram etc.) |
+| `home`, `site.order` | Projects and loose works in the original's order |
+| `notes` | Anything the import could not do (pictures that would not download) |
+
+### Model access
+
+The structure and caption steps use Claude when it is available:
+`ANTHROPIC_API_KEY` (production) or a signed-in `claude` CLI (development).
+Without either, or with `--no-model`, they fall back to layout and pattern
+rules; names, numbered titles, emails and menu sections are still handled, but
+titles hidden in body text and unusual captions come out rougher.
+
+## The copier
+
+The rest of this file describes the earlier approach, a page-by-page copy of
+the original site, kept for a possible "keep my exact site" option and for
+checking imports against the original.
 
 ## Run it
 

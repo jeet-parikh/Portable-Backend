@@ -22,13 +22,40 @@ function run(args, { input, cwd, onLine, timeoutMs } = {}) {
   });
 }
 
+// With an API key (production, or a server), calls go to the Claude API;
+// without one, to the signed-in Claude Code CLI (local development).
+export const hasApiKey = () => !!(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN);
+const MODELS = { sonnet: 'claude-sonnet-5-5', haiku: 'claude-haiku-5-5' };
+let client;
+
+async function extractJsonApi({ prompt, schema, system, model }) {
+  const { default: Anthropic } = await import('@anthropic-ai/sdk');
+  client ||= new Anthropic();
+  const id = MODELS[model] || model;
+  const params = {
+    model: id, max_tokens: 16000, system,
+    messages: [{ role: 'user', content: prompt }],
+    // Copying text into fields needs little reasoning.
+    output_config: { effort: 'low', format: { type: 'json_schema', schema } },
+  };
+  // On Sonnet a declined request is retried on a fallback model server-side.
+  const res = id === MODELS.sonnet
+    ? await client.beta.messages.create({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
+    : await client.messages.create(params);
+  if (res.stop_reason === 'refusal') throw new Error(`model declined: ${res.stop_details?.category ?? 'unknown'}`);
+  if (res.stop_reason === 'max_tokens') throw new Error('model output was cut off');
+  const text = res.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+  return { data: JSON.parse(text), costUsd: 0 };
+}
+
 /** One-shot structured extraction: prompt in, JSON matching `schema` out. No tools. */
-export async function extractJson({ prompt, schema, system, model = 'sonnet' }) {
+export async function extractJson({ prompt, schema, system, model = 'sonnet', timeoutMs = 180000 }) {
+  if (hasApiKey()) return extractJsonApi({ prompt, schema, system, model });
   const out = await run([
     '-p', '--model', model, '--tools', '', '--strict-mcp-config',
     '--system-prompt', system,
     '--output-format', 'json', '--json-schema', JSON.stringify(schema),
-  ], { input: prompt });
+  ], { input: prompt, timeoutMs });
   const res = JSON.parse(out);
   if (res.is_error) throw new Error(`model call failed: ${res.result}`);
   return { data: res.structured_output ?? JSON.parse(res.result), costUsd: res.total_cost_usd ?? 0 };

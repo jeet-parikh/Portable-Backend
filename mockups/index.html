@@ -1,0 +1,36 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Portable: two looks for an imported site</title>
+<style>body{font:14px/1.45 -apple-system,system-ui,sans-serif;background:#f2f2f0;color:#141414;margin:0;padding:32px 40px 80px}
+h1{font-size:22px;font-weight:600} .lede{max-width:820px;color:#555;margin:8px 0 0} section{margin-top:48px} h2{font-size:18px;font-weight:600} h2 span{font-weight:400;color:#888;font-size:14px;margin-left:8px}
+h3{font-size:13px;font-weight:500;color:#666;margin:20px 0 10px;text-transform:uppercase;letter-spacing:.04em} .row{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+figure{margin:0} .frame{position:relative;width:100%;aspect-ratio:1440/900;overflow:hidden;border:1px solid #d9d9d6;background:#fff}
+.frame img{width:100%} .frame iframe{position:absolute;top:0;left:0;width:1440px;height:900px;border:0;transform-origin:0 0}
+figcaption{margin-top:8px;color:#555} figcaption b{color:#141414;margin-right:4px}</style></head><body>
+<h1>One imported site, two ways to draw it</h1>
+<p class="lede">Each row uses the same imported data: projects, works, captions and bio in Portable's format. The middle column is the importer's renderer drawing it with the look it measured from their site (colours, type, spacing, columns, menu, how a project opens), nothing set by hand, and the whole site can be clicked through; the right column draws it with Portable's own look as portable-web renders it today (with a project page added).</p>
+<section><h2>Monica Müller <span>monicamueller.ch · Cargo 3</span></h2>
+    <h3>Home page</h3>
+    <div class="row">
+      <figure><div class="frame"><img src="shots/monica-home.jpg"></div><figcaption><b>Today</b> their site on Cargo 3</figcaption></figure>
+      <figure><div class="frame"><iframe src="monica/index.html" scrolling="no"></iframe></div><figcaption><b>Their look, rebuilt</b> from Portable's data and the look measured on import · <a href="monica/index.html" target="_blank">open the whole site</a></figcaption></figure>
+      <figure><div class="frame"><iframe src="monica-home-portable.html" scrolling="no"></iframe></div><figcaption><b>Portable look</b> ink palette, sans type, 2 columns, captions full</figcaption></figure>
+    </div>
+    <h3>Project page: The Black Cube</h3>
+    <div class="row">
+      <figure><div class="frame"><img src="shots/monica-project.jpg"></div><figcaption><b>Today</b> their site on Cargo 3</figcaption></figure>
+      <figure><div class="frame"><iframe src="monica/the-black-cube.html" scrolling="no"></iframe></div><figcaption><b>Their look, rebuilt</b> from Portable's data and the look measured on import · <a href="monica/the-black-cube.html" target="_blank">open the whole site</a></figcaption></figure>
+      <figure><div class="frame"><iframe src="monica-project-portable.html" scrolling="no"></iframe></div><figcaption><b>Portable look</b> ink palette, sans type, 2 columns, captions full</figcaption></figure>
+    </div></section><section><h2>Quinn Girard <span>quinngirard.com · Squarespace</span></h2>
+    <h3>Home page</h3>
+    <div class="row">
+      <figure><div class="frame"><img src="shots/quinn-home.jpg"></div><figcaption><b>Today</b> their site on Squarespace</figcaption></figure>
+      <figure><div class="frame"><iframe src="quinn/index.html" scrolling="no"></iframe></div><figcaption><b>Their look, rebuilt</b> from Portable's data and the look measured on import · <a href="quinn/index.html" target="_blank">open the whole site</a></figcaption></figure>
+      <figure><div class="frame"><iframe src="quinn-home-portable.html" scrolling="no"></iframe></div><figcaption><b>Portable look</b> white palette, mono type, 3 columns, captions full</figcaption></figure>
+    </div>
+    <h3>Project page: trip 2 store</h3>
+    <div class="row">
+      <figure><div class="frame"><img src="shots/quinn-project.jpg"></div><figcaption><b>Today</b> their site on Squarespace</figcaption></figure>
+      <figure><div class="frame"><iframe src="quinn/trip2store.html" scrolling="no"></iframe></div><figcaption><b>Their look, rebuilt</b> from Portable's data and the look measured on import · <a href="quinn/trip2store.html" target="_blank">open the whole site</a></figcaption></figure>
+      <figure><div class="frame"><iframe src="quinn-project-portable.html" scrolling="no"></iframe></div><figcaption><b>Portable look</b> white palette, mono type, 3 columns, captions full</figcaption></figure>
+    </div></section>
+<script>const fit=()=>document.querySelectorAll('.frame iframe').forEach(f=>f.style.transform='scale('+f.parentElement.clientWidth/1440+')');addEventListener('resize',fit);fit();</script>
+</body></html>

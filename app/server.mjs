@@ -156,8 +156,10 @@ function saveMedia(id) {
 }
 
 async function summary(id) {
-  const job = jobs.get(id);
+  let job = jobs.get(id);
   const site = await isSite(id);
+  // A finished copy whose folder has since been removed is gone: forget it.
+  if (job && job.status !== 'importing' && !site) { jobs.delete(id); media.delete(id); job = undefined; }
   const out = { id, status: job?.status || (site ? 'ready' : 'missing'), done: job?.done ?? 0, total: job?.total ?? 0, error: job?.error || null, url: job?.url || null, seconds: job?.seconds ?? null };
   if (out.status === 'importing') { out.elapsed = Math.round((Date.now() - job.startedAt) / 100) / 10; out.early = await exists(path.join(cloneDir(id), 'original', 'home', 'fold.jpg'));
     // Once the first pages are in (the ones shown side by side), they can be looked at while the rest follow.

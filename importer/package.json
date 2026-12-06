@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "import": "node src/portable.mjs",
     "copy": "node src/clone.mjs",
     "check": "node src/clone-deadcheck.mjs",
     "bench": "node src/clone-bench.mjs",
@@ -10,6 +11,7 @@
     "interact": "node src/clone-interact.mjs"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.17.0",
     "playwright": "^1.65.2",
     "sharp": "^0.35.6"
   }
