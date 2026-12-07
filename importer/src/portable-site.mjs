@@ -59,7 +59,7 @@
  *   layout: {
  *     nav: { placement: 'top' | 'side', align: 'split' | 'left' | 'center', style: 'plain' | 'chips', listWorks: boolean, group: boolean },
  *     logo: { uri: string, width: number, height: number, alt: string } | null,
- *     home: 'grid' | 'gallery' | 'cover', homeProject: string | null, mirror: boolean, cover: string | null,
+ *     home: 'grid' | 'gallery' | 'cover', homeProject: string | null, mirror: boolean, homeMedia: 'strip' | 'slideshow' | null, cover: string | null,
  *     grid: { kind: 'even' | 'masonry', caption: 'below' | 'over' | 'hover' | 'none', place: { [projectOrWorkId]: column } },
  *     project: { text: 'above' | 'below' | 'left' | 'right', title: boolean, titles: { [id]: boolean }, pager: boolean, align: 'left' | 'center', open: 'page' | 'panel', media: 'stack' | 'strip' | 'slideshow' },
  *     intro: 'plain' | 'statement' | 'none',
@@ -215,9 +215,10 @@ export function normalizeLook(l, ids = {}) {
     layout: {
       nav: { placement: oneOf(['top', 'side'], nav.placement, 'top'), align: oneOf(['split', 'left', 'center', 'middle'], nav.align, 'split'), style: oneOf(['plain', 'chips'], nav.style, 'plain'), listWorks: !!nav.listWorks, group: !!nav.group },
       logo,
-      menu: menu.length >= 2 ? menu : null,
+      menu: menu.length >= 1 ? menu : null,
       home: stage && L.home === 'stage' ? 'stage' : homeProject && L.home === 'gallery' ? 'gallery' : cover && L.home === 'cover' ? 'cover' : 'grid',
-      stage: L.home === 'stage' ? stage : null, homeProject, mirror: !!L.mirror && homeProject != null && L.home === 'gallery', cover,
+      stage: L.home === 'stage' ? stage : null, homeProject, mirror: !!L.mirror && homeProject != null && L.home === 'gallery',
+      homeMedia: homeProject && L.home === 'gallery' && !L.mirror && ['strip', 'slideshow'].includes(L.homeMedia) ? L.homeMedia : null, cover,
       grid: { kind: oneOf(['even', 'masonry'], grid.kind, 'even'), caption: oneOf(['below', 'over', 'hover', 'none'], grid.caption, 'below'),
         place: grid.kind === 'masonry' && grid.place && typeof grid.place === 'object' ? Object.fromEntries(Object.entries(grid.place).filter(([id, c]) => (projects.has(id) || works.has(id)) && Number.isInteger(c) && c >= 0 && c < 8)) : {} },
       project: { text: oneOf(['above', 'below', 'left', 'right'], pr.text, 'above'), title: pr.title !== false, titles: Object.fromEntries(Object.entries(pr.titles && typeof pr.titles === 'object' ? pr.titles : {}).filter(([id]) => projects.has(id) || works.has(id)).map(([id, t]) => [id, !!t])), pager: pr.pager !== false, align: oneOf(['left', 'center'], pr.align, 'left'), open: oneOf(['page', 'panel'], pr.open, 'page'), media: oneOf(['stack', 'strip', 'slideshow'], pr.media, 'stack') },
@@ -225,6 +226,27 @@ export function normalizeLook(l, ids = {}) {
       intro: oneOf(['plain', 'statement', 'none'], L.intro, 'plain'),
     },
   };
+}
+
+// A picture is one of the site's own copied files, or a picture on the web.
+const SAFE_URI = /^(media\/[\w.-]+|https:\/\/[^\s"'<>]+)$/;
+const SAFE_HREF = /^(https?:|mailto:|tel:)/i;
+
+/** A text page's blocks: known kinds only, and links that can only go somewhere real. */
+export function normalizeBlocks(blocks) {
+  const out = [];
+  for (const b of Array.isArray(blocks) ? blocks.slice(0, 400) : []) {
+    if (b?.type === 'heading' || b?.type === 'text') {
+      const text = b.type === 'heading' ? cleanText(b.text, 200) : cleanPara(b.text, 8000);
+      if (text) out.push({ type: b.type, text });
+    } else if (b?.type === 'list' || b?.type === 'links') {
+      const items = (Array.isArray(b.items) ? b.items.slice(0, 500) : [])
+        .map((it) => ({ text: cleanText(it?.text, 500), ...(SAFE_HREF.test(it?.href || '') && it.href.length <= 500 ? { href: it.href } : {}), ...(it?.note ? { note: cleanText(it.note, 200) } : {}) }))
+        .filter((it) => it.text);
+      if (items.length) out.push({ type: b.type, ...(b.title ? { title: cleanText(b.title, 120) } : {}), items });
+    }
+  }
+  return out;
 }
 
 /**
@@ -238,12 +260,12 @@ export function normalizeSite(s) {
   const workIds = new Set();
   const works = [];
   for (const w of s.works || []) {
-    if (!w?.id || workIds.has(w.id) || !w.photo?.uri) continue;
+    if (!w?.id || workIds.has(w.id) || !SAFE_URI.test(w.photo?.uri || '')) continue;
     workIds.add(w.id);
     works.push({
       id: String(w.id), createdAt: w.createdAt || new Date().toISOString(),
       photo: { id: w.photo.id || `photo_${w.id}`, uri: w.photo.uri, width: Math.round(w.photo.width) || 0, height: Math.round(w.photo.height) || 0 },
-      kind: oneOf(['image', 'video', 'embed'], w.kind, 'image'), ...(w.src ? { src: w.src } : {}),
+      kind: oneOf(['image', 'video', 'embed'], w.kind, 'image'), ...(/^https:\/\/[^\s"'<>]+$/.test(w.src || '') || SAFE_URI.test(w.src || '') ? { src: w.src } : {}),
       title: cleanText(w.title, 80), year: cleanText(w.year, 12), size: cleanText(w.size, 40), material: cleanText(w.material, 60),
       caption: cleanPara(w.caption, 1500),
       shown: { ...ALL_SHOWN, ...(w.shown || {}) }, onSite: w.onSite !== false,
@@ -272,7 +294,7 @@ export function normalizeSite(s) {
   const known = (id) => projectIds.has(id) || workIds.has(id);
   const home = [...new Set((s.home || []).filter(known))];
   const order = s.site?.order ? [...new Set(s.site.order.filter(known))] : null;
-  const pages = (s.pages || []).filter((p) => p?.id && (p.blocks || []).length).map((p) => ({ id: String(p.id), title: cleanText(p.title, 60) || 'About', blocks: p.blocks }));
+  const pages = (s.pages || []).filter((p) => p?.id).map((p) => ({ id: String(p.id), title: cleanText(p.title, 60) || 'About', blocks: normalizeBlocks(p.blocks) })).filter((p) => p.blocks.length);
   const look = normalizeLook(s.site?.look, { projects: projectIds, works: workIds, pages: new Set(pages.map((p) => p.id)), sections: sectionIds });
   return {
     version: 1,

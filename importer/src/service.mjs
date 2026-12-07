@@ -14,6 +14,8 @@
 //          sit in an <iframe>
 //   DELETE /imports/:id        stop a queued or running import
 //   GET    /health
+//   /sites/...                 artists' sites made from imports (sites.mjs)
+//   GET    /s/<slug>/<page>    a published site (no token)
 //
 // Every request but /health and preview links needs "Authorization: Bearer $SERVICE_TOKEN".
 // Settings (environment):
@@ -37,6 +39,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { storageFor } from './storage.mjs';
 import { isPublicHost } from './netguard.mjs';
+import { sitesFor } from './sites.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const TOKEN = process.env.SERVICE_TOKEN || '';
@@ -52,6 +55,8 @@ const exists = (f) => access(f).then(() => true, () => false);
 const readJson = async (f, d) => { try { return JSON.parse(await readFile(f, 'utf8')); } catch (e) { if (d !== undefined) return d; throw e; } };
 const storage = storageFor(process.env);
 await mkdir(DATA, { recursive: true });
+const SITES = path.resolve(process.env.SITES_DIR || path.join(DATA, '..', 'sites'));
+await mkdir(SITES, { recursive: true });
 
 // ---------- jobs ----------
 // A job is kept in memory and in DATA/<id>/job.json, so a restart keeps the list.
@@ -181,6 +186,22 @@ async function spendOf(dir) {
   return Math.round(text.split('\n').reduce((a, l) => a + (Number(l) || 0), 0) * 10000) / 10000;
 }
 
+// ---------- sites ----------
+// A finished import's site.json and pictures, for making an artist's site from it.
+const sites = sitesFor({
+  dir: SITES,
+  importSite: async (id) => {
+    const job = safeId(id) && jobs.get(id);
+    if (job?.status !== 'done') return null;
+    const dir = path.join(dirOf(id), 'portable');
+    return { dir, site: await readJson(path.join(dir, 'site.json')) };
+  },
+});
+// The newest finished import of the same site, so trying the same address again
+// doesn't import it all over (asked for with {"reuse": true}).
+const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } };
+const latestDone = (url) => [...jobs.values()].filter((j) => j.status === 'done' && hostOf(j.url) === hostOf(url)).sort((a, b) => b.createdAt - a.createdAt)[0];
+
 // ---------- http ----------
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript', '.json': 'application/json', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.svg': 'image/svg+xml', '.mp4': 'video/mp4', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf' };
 const send = (res, code, body, type = 'application/json') => {
@@ -237,8 +258,10 @@ createServer(async (req, res) => {
       const f = area && parts.length >= 4 && within(path.join(site, area), parts.slice(3).join('/'));
       return f ? sendFile(res, f) : fail(res, 404, 'not found');
     }
+    if (parts[0] === 's') return sites.servePublic(req, res, parts);
     if (!authorized(req)) return fail(res, 401, 'unauthorized');
 
+    if (parts[0] === 'sites') return sites.serve(req, res, parts, u);
     if (parts[0] !== 'imports') return fail(res, 404, 'not found');
     if (parts.length === 1 && req.method === 'POST') {
       const b = await body(req).catch(() => null);
@@ -247,6 +270,8 @@ createServer(async (req, res) => {
       if (!url || !(await isPublicHost(new URL(url).hostname))) return fail(res, 400, 'That is not a public web address.');
       // For now the artist says the site is theirs; real checks come later.
       if (b.owner !== true) return fail(res, 400, 'Confirm this is your own site (owner: true).');
+      const again = b.reuse === true && latestDone(url);
+      if (again) return send(res, 200, view(again));
       return send(res, 202, view(await create(url, typeof b.by === 'string' ? b.by.slice(0, 200) : null)));
     }
     if (parts.length === 1 && req.method === 'GET') {

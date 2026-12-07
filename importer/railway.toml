@@ -1,0 +1,26 @@
+# Railway config for the import service. Not deployed yet. To deploy:
+#   1. New project -> Deploy from GitHub repo -> this repo.
+#   2. Service -> Settings -> Root Directory: importer
+#   3. Service -> Volumes -> add one mounted at /data
+#      (imports and kept sites live there; without it they are lost on deploy).
+#   4. Service -> Variables:
+#        SERVICE_TOKEN, ANTHROPIC_API_KEY,
+#        SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY,
+#        MAX_CONCURRENT=2, IMPORT_MAX_USD=3, IMPORT_TIMEOUT_MIN=20
+#      PORT is set by Railway. DATA_DIR=/data/imports comes from the Dockerfile.
+#   5. Service -> Settings -> Networking -> Generate Domain.
+#   6. Leave "Serverless" (app sleeping) off: imports run for minutes after the
+#      request that started them, so the service must not be put to sleep.
+# Two Chromium imports at once need about 4 GB of memory.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/health"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5
+# One copy only: the job queue is in memory and the volume attaches to one.
+numReplicas = 1

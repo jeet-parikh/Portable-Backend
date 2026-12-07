@@ -28,6 +28,25 @@ All calls but `/health` and preview links need
 | `GET /imports` | The last 100 jobs. |
 | `GET /health` | `{ok, running, queued}`. |
 
+`POST /imports` also takes `"reuse": true`: if the same site (by host name) was imported before and finished, that import comes back (`200`) instead of a new one.
+
+### Sites
+
+What an import becomes once the artist keeps it (`src/sites.mjs`). Kept in `SITES_DIR` (default: `sites/` next to `DATA_DIR`).
+
+| Call | What it does |
+|---|---|
+| `POST /sites` `{"importId": "...", "slug": "alice", "by": "<user id>"}` | Makes a site from a finished import and publishes it as imported. `409` if the address is taken. |
+| `GET /sites/check/:slug` | `{available, reason?}`. 3–40 lowercase letters, numbers and dashes; some names are reserved. |
+| `GET /sites?by=<user id>` | The sites someone made. |
+| `GET /sites/:slug` | `{meta, site, live}`: the working copy, and the published `site.json` (or null). |
+| `PUT /sites/:slug` `{"site": {...}, "pending": [...]}` | Saves the working copy, checked by `normalizeSite`. `pending` lists what changed since publishing (work ids, `project:<id>`, `page:<id>`, `about`). |
+| `POST /sites/:slug/media` | Body: a picture file (up to 40 MB). Saved as webp, at most 2000px. Answers `{uri, width, height}` for a work's `photo`. |
+| `POST /sites/:slug/publish` | Draws the working copy in the site's look and makes it live. |
+| `GET /sites/:slug/media/<file>` | One picture. |
+| `GET /sites/:slug/draft/<page>` | The working copy drawn, for the studio's preview. |
+| `GET /s/:slug/<page>` | **The live site. Needs no token.** |
+
 A job:
 
 ```json
@@ -73,6 +92,6 @@ node test/service.test.mjs
 
 Takes about 3 minutes against real public sites. It starts its own copies of the service and covers requests, auth, a full import, stopping, restart, the timeout and the spend cap. With `ANTHROPIC_API_KEY` set it spends about $0.10.
 
-## Deploy (Fly.io)
+## Deploy (Railway)
 
-See the top of `fly.toml`. Not deployed yet.
+See the top of `railway.toml`: root directory `importer`, a volume at `/data`, and the variables listed there. `fly.toml` is kept for Fly.io but no longer the plan.
