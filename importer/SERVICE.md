@@ -24,6 +24,7 @@ All calls but `/health` and preview links need
 | `GET /imports/:id` | The job (below). Poll every few seconds while `status` is `queued` or `running`. |
 | `GET /imports/:id/site` | `site.json`, once `done`. Pictures in it are `media/<file>` paths. |
 | `GET /imports/:id/media/<file>` | One copied picture. |
+| `GET /imports/:id/files` | Lists what the import left behind (its log, what the crawler saw), in any state. `GET /imports/:id/files/<path>` returns one. For finding out why an import went wrong. |
 | `DELETE /imports/:id` | Stops a queued or running import. |
 | `GET /imports` | The last 100 jobs. |
 | `GET /health` | `{ok, running, queued}`. |

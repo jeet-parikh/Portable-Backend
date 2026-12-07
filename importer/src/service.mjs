@@ -9,6 +9,7 @@
 //   GET    /imports/:id        the job: status, steps, spend, counts
 //   GET    /imports/:id/site   site.json (when done)
 //   GET    /imports/:id/media/<file>     a copied picture
+//   GET    /imports/:id/files[/<path>]   what the import left behind, in any state (for finding faults)
 //   GET    /preview/<key>/look/<page>    the rebuilt site in its own look; the
 //          job's previewUrl gives the link, which needs no token, so it can
 //          sit in an <iframe>
@@ -160,6 +161,11 @@ function start(job) {
       job.counts = { projects: site.projects.length, works: site.works.length, pages: site.pages.length, sections: site.sections.length };
       job.notes = site.notes;
       job.modelUsed = /\(model\)/.test(log);
+      // A site that came back with nothing in it was not read, whatever the importer says.
+      if (!site.works.length && !site.pages.length && !site.sections.length) {
+        job.status = 'unreadable';
+        job.error = 'We couldn’t read anything from this site. It may be blocking visits from our server; try again in a few minutes.';
+      } else
       try { job.stored = await storage.store(job, path.join(out, 'portable')); job.status = 'done'; }
       catch (e) { job.status = 'failed'; job.error = `The site was imported but could not be stored: ${e.message}`; }
     } else if (code === 2) {
@@ -289,6 +295,16 @@ createServer(async (req, res) => {
       return send(res, 200, view(job));
     }
     if (req.method !== 'GET') return fail(res, 405, 'method not allowed');
+    // Everything an import left behind (its log, what the crawler saw), in any
+    // state: for finding out why an import went wrong.
+    if (parts[2] === 'files') {
+      if (parts.length === 3) {
+        const all = await readdir(dirOf(id), { recursive: true, withFileTypes: true }).catch(() => []);
+        return send(res, 200, all.filter((e) => e.isFile()).map((e) => path.relative(dirOf(id), path.join(e.parentPath, e.name))).filter((f) => !/(^|\/)media\//.test(f)).sort());
+      }
+      const f = within(dirOf(id), parts.slice(3).join('/'));
+      return f && (await exists(f)) ? sendFile(res, f) : fail(res, 404, 'not found');
+    }
     if (job.status !== 'done') return fail(res, 409, `The import is ${job.status}.`);
     if (parts[2] === 'site' && parts.length === 3) return sendFile(res, path.join(site, 'site.json'));
     if (parts[2] === 'media' && parts.length === 4) { const f = within(path.join(site, 'media'), parts[3]); return f ? sendFile(res, f) : fail(res, 404, 'not found'); }
