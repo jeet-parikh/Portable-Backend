@@ -237,7 +237,9 @@ function draftContent(homeDom, origin, pages) {
     const homeOrder = new Map(entries.map((e, i) => [e.id, i]));
     const listedBy = (p) => linkIds.get(p.id).filter((id) => !nav.has(id));
     // A menu item that repeats most of the home page's own list of works ("Work", "All projects") is the index again.
-    const homeWorkIds = new Set(works.map((w) => w.id));
+    // (Only a list of works counts: a home page that links to nothing but the menu has none,
+    // and a "Portfolio" page in that menu is the work itself.)
+    const homeWorkIds = new Set(works.map((w) => w.id).filter((id) => !nav.has(id)));
     const alias = new Set(pages.filter((p) => (nav.has(p.id) || homeOrder.has(p.id)) && homeWorkIds.size >= 4
       && (listedBy(p).filter((id) => homeWorkIds.has(id)).length >= homeWorkIds.size * 0.6
         || (/^(work|works|all|index|portfolio|projects|selected-works?|home|gallery)$/i.test(p.id) && linkIds.get(p.id).filter((id) => homeWorkIds.has(id)).length >= homeWorkIds.size * 0.6))).map((p) => p.id));
@@ -277,7 +279,8 @@ function draftContent(homeDom, origin, pages) {
     const byId = new Map(pages.map((p) => [p.id, p]));
     const count = new Map();
     for (const w of works) count.set(w.title.toLowerCase(), (count.get(w.title.toLowerCase()) || 0) + 1);
-    const GENERIC = /^(view|see|read|learn|enter|open|more|click|details|project|→|>|\+)\b|→$/i;
+    // (Pager words from a post's "Previous / Next" links are not titles either.)
+    const GENERIC = /^(view|see|read|learn|enter|open|more|click|details|project|skip to|→|>|\+)\b|→$|^[←‹<]|^(prev|previous|next|older|newer|back|forward)(\s+(post|project|page|entry|work|article))?\s*[←→‹›<>]*$/i;
     const pretty = (id) => id.replace(/[-_]+/g, ' ').replace(/^./, (c) => c.toUpperCase());
     for (const w of works) {
       if (w.title && !GENERIC.test(w.title) && w.title.length <= 70 && !w.title.includes('\n') && count.get(w.title.toLowerCase()) === 1) continue;
@@ -363,6 +366,8 @@ async function prepare() {
   const homePics = new Set(pageContent(homeDom).media.map((m) => m.key));
   for (const p of site.pages) {
     if (p === home || p.desktop?.error) continue;
+    // A page the server says is missing ("404 Not Found", "Oops! Page Not Found.") is not a page.
+    if (p.status >= 400 || /^(404\b|page not found|not found\b|oops!? page not found)/i.test((p.title || '').trim())) { notPages.push(p.url); continue; }
     // Listing, search and shop plumbing is not content.
     if (/(^|[/-])(tag|tags|category|categories|search|cart|checkout|account|login)([/-]|$)/i.test(new URL(p.url).pathname.slice(1))) { notPages.push(p.url); continue; }
     const dom = await readDom(path.join(crawlDir, p.dir, 'dom-desktop.json'));
@@ -382,6 +387,8 @@ async function prepare() {
       .sort((a, b) => px(b) - px(a) || a.rect.y - b.rect.y)[0];
     // Every internal link on the page (hidden hover captions and linked images included), in page order.
     const links = dom.nodes.filter((n) => n.href && !n.inOverlay).map((n) => ({ href: n.href, text: n.text && n.text.length <= 80 ? n.text.trim() : '' }));
+    // (Links set inside a block of text, as a menu page written as one paragraph has them, count too.)
+    for (const n of dom.nodes) if (!n.href && !n.inOverlay && n.runs) for (const r of n.runs) if (r.href && !links.some((l) => l.href === r.href)) links.push({ href: r.href, text: (r.text || '').trim().slice(0, 80) });
     pages.push({ id: idForUrl(p.url), url: p.url, dir: p.dir, title: p.title, heading: heading && px(heading) >= 15 ? heading.text.trim() : '', hasPanel: !!dom.overlay, texts: c.texts.map((t) => ({ text: t.text, href: t.href })), links, media: c.media, gallery: c.gallery, captionAlign: c.captionAlign, ...(c.groups ? { groups: c.groups } : {}) });
   }
 
@@ -462,10 +469,14 @@ async function prepare() {
   // How many of the site's pages the home page links to: whether its menu could be read.
   draft.home.menuLinks = new Set(homeDom.nodes.filter((n) => n.href && n.text && !n.hidden).map((n) => idForHref(n.href, site.origin)).filter((id) => id && id !== 'home' && pages.some((p) => p.id === id))).size;
   const withMedia = new Set(pages.filter((p) => p.media.length).map((p) => p.id));
-  const homeMedia = pageContent(homeDom).media.filter((m) => !chrome.has(m.key) && (m.kind !== 'image' || ((m.width || 200) >= 200 && !/\.svg(\?|$)/i.test(m.src))));
+  // (A long grid of thumbnails, a "Featured" wall that opens each one large, counts too.)
+  const homeRaw = pageContent(homeDom).media.filter((m) => !chrome.has(m.key) && !/\.svg(\?|$)/i.test(m.src || ''));
+  const minW = homeRaw.filter((m) => m.kind === 'image' && (m.width || 200) >= 120).length >= 24 ? 120 : 200;
+  const homeMedia = homeRaw.filter((m) => m.kind !== 'image' || (m.width || 200) >= minW);
   if (draft.home.works.filter((w) => withMedia.has(w.id)).length < 3 && homeMedia.length >= 6) {
     const id = known.has('work') ? 'selected-work' : 'work';
-    pages.push({ id, url: site.origin + '/', dir: home.dir, title: 'Work', heading: 'Work', hasPanel: false, texts: [], links: [], media: homeMedia, synthetic: true });
+    const kind = pageContent(homeDom).gallery;
+    pages.push({ id, url: site.origin + '/', dir: home.dir, title: 'Work', heading: 'Work', hasPanel: false, texts: [], links: [], media: homeMedia, synthetic: true, gallery: kind === 'strip' || kind === 'slideshow' ? kind : 'stack' });
     draft.home.works.unshift({ id, title: 'Work', year: '', section: '', tags: [] });
     // The words on a one-page site sit among its pictures: they go with the gallery, not above the menu.
     const words = pageContent(homeDom).texts.filter((t) => !t.href && t.text.length >= 40 && !/cookie|privacy policy/i.test(t.text)).map((t) => t.text.trim());
@@ -475,19 +486,34 @@ async function prepare() {
   } else {
     // A home page that is itself a gallery: pictures of its own, which no
     // other page shows and which do not link to one. It becomes the first work.
-    const elsewhere = new Set([...Object.values(covers).flat().map((c) => c.key), ...pages.flatMap((p) => p.media.map((m) => m.key))]);
-    const linked = new Set(homeDom.nodes.filter((n) => n.tag === 'img' && n.src && n.href && known.has(idForHref(n.href, site.origin))).map((n) => imageKey(n.src)));
+    // (A picture that opens a page of that one artwork, as Format galleries do, is still the gallery's own.)
+    const single = new Set(pages.filter((p) => p.media.length <= 3).map((p) => p.id));
+    const opensItself = (n) => { const id = idForHref(n.href, site.origin); const pg = pages.find((p) => p.id === id); return !!pg && single.has(id) && pg.media.some((m) => m.key === imageKey(n.src)); };
+    const elsewhere = new Set([...Object.entries(covers).filter(([id]) => !single.has(id)).flatMap(([, list]) => list).map((c) => c.key), ...pages.filter((p) => !single.has(p.id)).flatMap((p) => p.media.map((m) => m.key))]);
+    const linked = new Set(homeDom.nodes.filter((n) => n.tag === 'img' && n.src && n.href && known.has(idForHref(n.href, site.origin)) && !opensItself(n)).map((n) => imageKey(n.src)));
     const ownMedia = homeMedia.filter((m) => !elsewhere.has(m.key) && !linked.has(m.key));
     // (So is a single screen of a few large pictures of its own beside the menu, with no index on it.)
     const hc = pageContent(homeDom);
     // (Such a strip may borrow a picture or two from the works; it is still the home page's own.)
     const few = linked.size === 0 && ownMedia.length >= 2 && ownMedia.length >= homeMedia.length * 0.6 && homeMedia.length <= 8 && homeDom.scrollHeight <= homeDom.viewport.h * 1.2
       && !homeDom.nodes.some((n) => n.tag === 'img' && n.rect.w >= homeDom.viewport.w * 0.9 && n.rect.h >= homeDom.viewport.h * 0.8);
-    if (ownMedia.length >= (draft.home.works.length ? 6 : 2) || few) {
+    // (And so is a long run of pictures that open no page, a "Featured" selection drawn from the projects.)
+    const unlinked = homeMedia.filter((m) => !linked.has(m.key));
+    // (Not when headings down the page lead to the projects and the pictures under them are those projects' own:
+    // that home is an index of the work, "Books & Publishing - Click for more" over a few of its covers.)
+    const heads = homeDom.nodes.filter((n) => n.text && n.href && !n.hidden && n.rect.x > homeDom.viewport.w * 0.2 && n.rect.y > homeDom.viewport.h * 0.3 && !['home', null, undefined, ''].includes(idForHref(n.href, site.origin))).sort((a, b) => a.rect.y - b.rect.y);
+    const homePics = homeDom.nodes.filter((n) => (n.tag === 'img' || n.tag === 'video') && !n.hidden && n.rect.w >= 60);
+    const headed = heads.filter((h, i) => homePics.filter((p) => p.rect.y > h.rect.y && p.rect.y < (heads[i + 1]?.rect.y ?? Infinity)).length >= 1).length;
+    // (Three or more such headings, each over its pictures.)
+    const borrowed = homeMedia.filter((m) => elsewhere.has(m.key)).length;
+    const isIndex = headed >= 3 && heads.length <= 24;
+    const curated = !isIndex && unlinked.length >= 24 && unlinked.length >= homeMedia.length * 0.8 && linked.size <= 3;
+    if (process.env.PT_DEBUG) console.log('home gallery:', { headed, borrowed, isIndex, home: homeMedia.length, own: ownMedia.length, linked: linked.size, unlinked: unlinked.length, few, curated });
+    if ((ownMedia.length >= (draft.home.works.length ? 6 : 2) && !isIndex) || few || curated) {
       const id = known.has('home-gallery') ? 'home-work' : 'home-gallery';
       // Its name is what the menu calls the link back to the home page, when that is not the site's own name.
       const name = homeDom.nodes.find((n) => n.text && n.href && !n.href.startsWith('#') && !n.hidden && idForHref(n.href, site.origin) === 'home' && n.text.trim().length <= 40 && n.text.trim().toLowerCase() !== (draft.home.site.title || '').toLowerCase() && !/^(home|index)$/i.test(n.text.trim()))?.text.trim() || 'Work';
-      pages.push({ id, url: site.origin + '/', dir: home.dir, title: name, heading: name, hasPanel: false, texts: [], links: [], media: few ? homeMedia : ownMedia, gallery: hc.gallery === 'strip' ? 'strip' : 'stack', synthetic: true });
+      pages.push({ id, url: site.origin + '/', dir: home.dir, title: name, heading: name, hasPanel: false, texts: [], links: [], media: few ? homeMedia : homeMedia.filter((m) => !linked.has(m.key)), gallery: hc.gallery === 'strip' ? 'strip' : 'stack', synthetic: true });
       draft.home.works.unshift({ id, title: name, year: '', section: '', tags: [] });
       draft.works[id] = { id, title: name, year: '', category: '', text: [], details: [] };
       draft.home.layout = 'gallery';
@@ -502,11 +528,16 @@ async function prepare() {
     const menu = draft.home.menuLinks >= 1;
     const hero = menu && !big && draft.home.layout !== 'gallery' && homeDom.scrollHeight <= vh * 1.4
       ? homeDom.nodes.filter((n) => n.tag === 'img' && n.src && !n.src.startsWith('data:') && !n.hidden && !chrome.has(imageKey(n.src)) && n.rect.w >= vw * 0.25 && n.rect.h >= vh * 0.3) : [];
-    const one = big || (hero.length === 1 ? hero[0] : null);
-    if (one && menu && homeDom.scrollHeight <= vh * 1.4 && draft.home.layout !== 'gallery') {
+    // A long page that opens on a picture across the whole screen under the menu (a builder's hero banner) starts with it too.
+    const banner = menu && draft.home.layout !== 'gallery' && homeDom.scrollHeight > vh * 1.4
+      ? homeDom.nodes.find((n) => n.tag === 'img' && n.src && !n.src.startsWith('data:') && !n.hidden && !n.slide && !chrome.has(imageKey(n.src)) && n.rect.w >= vw * 0.95 && n.rect.h >= vh * 0.4 && n.rect.y < vh * 0.25) : null;
+    const one = big || (hero.length === 1 ? hero[0] : null) || banner;
+    if (one && menu && (homeDom.scrollHeight <= vh * 1.4 || one === banner || (one === big && one.rect.w >= vw * 0.95)) && draft.home.layout !== 'gallery') {
       draft.home.layout = 'hero';
       draft.home.site.cover = { kind: 'image', key: imageKey(one.src), src: one.src, width: one.natural?.w > 2 ? one.natural.w : Math.round(one.rect.w), height: one.natural?.h > 2 ? one.natural.h : Math.round(one.rect.h), alt: one.alt || '' };
       draft.home.heroWidth = Math.round((one.rect.w / vw) * 1000) / 1000;
+      // A banner: cropped to the band it fills on the original, with the words set over it.
+      if (one === banner || (homeDom.scrollHeight > vh * 1.4 && one.rect.w >= vw * 0.95)) draft.home.banner = Math.round((Math.min(one.rect.h, vh) / vw) * 1000) / 1000;
       // Words set right under the picture are its caption.
       const cap = said.filter((n) => !n.href && n.rect.y >= one.rect.y + one.rect.h - 4 && n.rect.y <= one.rect.y + one.rect.h + 80 && n.rect.x + n.rect.w / 2 >= one.rect.x - 40 && n.rect.x + n.rect.w / 2 <= one.rect.x + one.rect.w + 40 && n.text.length <= 400).sort((a, b) => a.rect.y - b.rect.y).slice(0, 4);
       if (cap.length) draft.home.site.cover.caption = cap.map((n) => n.text.trim()).join('\n');
@@ -518,6 +549,35 @@ async function prepare() {
     }
   }
   await writeFile(path.join(extractDir, 'pages.json'), JSON.stringify({ origin: site.origin, home: home.dir, pages, covers, chrome: [...chrome], notPages }, null, 1));
+
+  // The plan: every page with where it is linked from, and the menu as written, for
+  // the model to say what each page is (a body of work, a shop, a blog post, a course
+  // for sale, a leftover copy) and whether the site shows it to visitors.
+  {
+    const menu = (homeDom.menu?.length ? homeDom.menu : (await readDom(path.join(crawlDir, (pages.find((p) => !p.synthetic) || {}).dir || home.dir, 'dom-desktop.json')).catch(() => ({}))).menu) || [];
+    const menuIds = new Set(menu.map((m) => m.href && idForHref(m.href, site.origin)).filter(Boolean));
+    const homeLinkIds = new Set(homeDom.nodes.filter((n) => n.href).map((n) => idForHref(n.href, site.origin)).filter(Boolean));
+    const from = new Map();
+    for (const p of pages) for (const id of new Set((p.links || []).map((l) => idForHref(l.href, site.origin)).filter((x) => x && x !== p.id))) (from.get(id) || from.set(id, []).get(id)).push(p.id);
+    const navLike = new Set([...from].filter(([, v]) => pages.length >= 4 && v.length >= pages.length * 0.7).map(([k]) => k));
+    await writeFile(path.join(extractDir, 'reach.json'), JSON.stringify({ menu: [...new Set([...menuIds, ...navLike])], home: [...homeLinkIds], homeMedia: pageContent(homeDom).media.map((m) => m.key) }));
+    const real = pages.filter((p) => !p.synthetic);
+    const line = (p) => {
+      const src = [menuIds.has(p.id) || navLike.has(p.id) ? 'menu' : null, homeLinkIds.has(p.id) ? 'home page' : null, ...(from.get(p.id) || []).filter((x) => !navLike.has(p.id)).slice(0, 4)].filter(Boolean);
+      const words = p.texts.map((t) => t.text).join(' / ').replace(/\s+/g, ' ').slice(0, 180);
+      return `- ${p.id} | ${decodeURI(new URL(p.url).pathname)} | title: ${JSON.stringify(p.title || '')}${p.heading ? ` | heading: ${JSON.stringify(p.heading)}` : ''} | ${p.media.filter((m) => m.kind === 'image').length} pictures${p.media.some((m) => m.kind !== 'image') ? `, ${p.media.filter((m) => m.kind !== 'image').length} videos` : ''} | linked from: ${src.length ? src.join(', ') : 'nothing (only in the sitemap)'} | words: ${JSON.stringify(words)}`;
+    };
+    const synth = pages.filter((p) => p.synthetic).map((p) => p.id);
+    await writeFile(path.join(extractDir, 'plan.input.md'), [
+      `Site: ${site.origin}`, `Home page title: ${homeDom.title}`, '',
+      'The menu, as written in the page (indented entries sit inside a folder or dropdown; [hidden] entries show only on hover or click):',
+      ...(menu.length ? menu.map((m) => `${'  '.repeat(Math.min(m.depth, 4))}- ${m.hidden ? '[hidden] ' : ''}${JSON.stringify(m.text)}${m.href ? ` -> ${m.href}` : ''}`) : ['(no menu could be read)']),
+      '', `Words on the home page: ${JSON.stringify(homeDom.nodes.filter((n) => n.text && !n.hidden).map((n) => n.text).join(' / ').replace(/\s+/g, ' ').slice(0, 600))}`,
+      ...(synth.length ? ['', `(The home page's own pictures are kept as: ${synth.join(', ')}. Do not list it.)`] : []),
+      '', `Pages that were read (${real.length}): id | address | browser title | heading | pictures | linked from | first words`,
+      ...real.map(line),
+    ].join('\n'));
+  }
 
   // Home: the index. Gives site identity, sections, the order of works, and
   // any text tucked behind toggles (info panels are in the DOM but hidden).
@@ -552,6 +612,8 @@ async function prepare() {
 // ---------- model ----------
 const SYSTEM = `You convert text scraped from an artist's or designer's portfolio website into structured content for a rebuild of the same site. Copy text exactly as written: same language, spelling, capitalisation and punctuation. Never translate, summarise, correct or invent. If something is not present, leave it empty.`;
 
+const PLAN_SYSTEM = `You help import an artist's existing portfolio website into a new portfolio site. You read a summary of the site's pages and judge what each one is, from its address, title, words, number of pictures and what links to it.`;
+
 const HOME_SCHEMA = {
   type: 'object', additionalProperties: false,
   required: ['site', 'sections', 'works', 'pages', 'notes'],
@@ -573,6 +635,27 @@ const HOME_SCHEMA = {
     notes: { type: 'string', description: 'Anything a designer rebuilding this site should know that the fields above cannot hold: controls seen (view toggles, pagination, filters), and anything ambiguous.' },
   },
 };
+const PLAN_ROLES = ['project', 'work', 'works-index', 'about', 'contact', 'cv', 'press', 'text', 'shop', 'blog', 'events', 'services', 'legal', 'placeholder', 'other'];
+const PLAN_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['pages', 'notes'],
+  properties: {
+    pages: { type: 'array', description: 'Every page listed, once each.', items: { type: 'object', additionalProperties: false, required: ['id', 'role', 'portfolio', 'duplicateOf'], properties: {
+      id: { type: 'string', description: 'The page id exactly as listed' },
+      role: { type: 'string', enum: PLAN_ROLES, description: [
+        'project: a body of the artist\'s own work (a series, a project, a body of paintings, a client project, a gallery of their work), including a "Portfolio" or "Work" page that shows the pictures themselves.',
+        'work: the page of one single artwork (title, medium, size), usually reached from a gallery.',
+        'works-index: a page that only lists other project pages, each picture or title linking to its own page.',
+        'about / contact / cv / press: as named. text: any other page of words the artist would keep (statement, exhibitions list, teaching history).',
+        'shop: a shop, store, cart, product or prints-for-sale page. blog: a blog, journal, news or articles index or post, a newsletter. events: event listings or a single event.',
+        'services: selling something other than the artworks: courses, classes, workshops, tours, coaching, booking, commission request forms, design or web services for others, a podcast.',
+        'legal: privacy, terms, imprint, shipping, returns. placeholder: builder template or demo content (lorem ipsum, "example project", "your title here"), an empty or test page. other: none of these.',
+      ].join(' ') },
+      portfolio: { type: 'boolean', description: 'True when visitors reach this page from the menu (folders and dropdowns included), from the home page, or from a works index the menu leads to. False for pages nothing visible links to (only in the sitemap), old or hidden copies, and drafts.' },
+      duplicateOf: { type: 'string', description: 'When this page repeats another listed page (an older copy, "copy-of-…", "-1"/"-old" variants, the same artwork under a second address), that page\'s id; else empty.' },
+    } } },
+    notes: { type: 'string', description: 'Anything unclear, briefly.' },
+  },
+};
 const BATCH_SCHEMA = {
   type: 'object', additionalProperties: false, required: ['works'],
   properties: { works: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'title', 'year', 'category', 'text', 'details'], properties: {
@@ -592,13 +675,16 @@ async function model() {
       const out = path.join(extractDir, f.replace('.input.md', '.output.json'));
       if (await exists(out)) continue;
       const isHome = f.startsWith('home');
+      const isPlan = f.startsWith('plan');
       const body = await readFile(path.join(extractDir, f), 'utf8');
-      const prompt = isHome
+      const prompt = isPlan
+        ? `Below is the menu of an artist's portfolio website and every page that was read from it. Say what each page is and whether the site shows it to visitors as part of the portfolio. The goal is to rebuild the artist's portfolio: their bodies of work, and their about, CV and contact pages.\n\n${body}`
+        : isHome
         ? `Below is the text of a portfolio site's index page. Fill in the schema.\n\n${body}`
         : `Below are several work/project pages from one portfolio site. Return one entry per ### heading. If a page is clearly not a single work (for example an About page), still return it with what applies.\n\n${body}`;
       // One call that fails leaves its pages to the layout-only draft; the rest still count.
       try {
-        const { data, costUsd } = await extractJson({ prompt, schema: isHome ? HOME_SCHEMA : BATCH_SCHEMA, system: SYSTEM, timeoutMs: 150000 });
+        const { data, costUsd } = await extractJson({ prompt, schema: isPlan ? PLAN_SCHEMA : isHome ? HOME_SCHEMA : BATCH_SCHEMA, system: isPlan ? PLAN_SYSTEM : SYSTEM, timeoutMs: 150000 });
         cost += costUsd;
         await writeFile(out, JSON.stringify(data, null, 1));
         console.log(`model: ${f} done`);
@@ -670,6 +756,7 @@ async function assemble() {
     p.blocks = draft.home.pages.find((d) => d.id === p.id)?.blocks
       || (pageById.get(p.id)?.texts || []).filter((t) => t.text.trim().length > 1).map((t) => (t.href ? { type: 'links', items: [{ text: t.text.trim(), href: t.href }] } : { type: 'text', text: t.text }));
   }
+  if (modelled) for (const w of [...draft.home.works].reverse()) if (pageById.get(w.id)?.synthetic && !home.works.some((x) => x.id === w.id)) home.works.unshift(w);
   const details = new Map(Object.entries(draft.works));
   for (const f of (await readdir(extractDir)).filter((f) => /^batch-.*\.output\.json$/.test(f))) {
     for (const w of (await readJson(path.join(extractDir, f))).works) details.set(w.id, w);
@@ -756,12 +843,191 @@ async function assemble() {
     works.at(-1).visible = false;
     unlisted.push(p.id);
   }
+  // A page passed over as an index, or as the index again, that shows pictures of its
+  // own (not the covers of what it lists, not another work's) is a gallery: nothing is lost.
+  {
+    const used = new Set([...works.flatMap((w) => (pageById.get(w.id)?.media || []).map((m) => m.key)), ...Object.values(covers).flat().map((c) => c.key)]);
+    for (const id of home.skip || []) {
+      const p = pageById.get(id);
+      if (!p || listed.has(id) || p.synthetic || id === 'home') continue;
+      const own = p.media.filter((m) => !used.has(m.key));
+      if (own.length < 4 || own.length < p.media.length * 0.5) continue;
+      const d = draft.home.works.find((w) => w.id === id);
+      addWork(id, { title: d?.title || p.heading || (p.title || '').split(/\s+[|–—·-]\s+/)[0].trim() });
+      console.log(`assemble: kept ${id} (${own.length} pictures of its own) as a work`);
+    }
+  }
   // If the index accounts for only a sliver of the pages that hold pictures,
   // the site's navigation was not readable; show everything rather than an empty site.
   const shown = works.filter((w) => w.visible && w.media.length).length;
   // Never an empty site: with nothing on show, everything that holds pictures is shown.
   if (shown === 0 && !home.site.cover) for (const w of works) if (w.media.length) w.visible = true;
   if (unlisted.length >= 5 && (home.menuLinks ?? 0) < 2 && shown < 0.2 * works.filter((w) => w.media.length).length) for (const w of works) if (w.media.length) w.visible = true;
+
+  // The plan: pages that are not the portfolio (shop, blog, courses for sale, events,
+  // templates, leftover copies) are not imported; bodies of work the site shows are on
+  // show, and those nothing links to are kept as hidden drafts.
+  const dropped = [];
+  const plan = await readJson(path.join(extractDir, 'plan.output.json')).catch(() => null);
+  if (plan?.pages?.length) {
+    const role = new Map(plan.pages.map((p) => [p.id, p]));
+    const JUNK = new Set(['shop', 'blog', 'events', 'services', 'legal', 'placeholder']);
+    const synthetic = (w) => !!pageById.get(w.id)?.synthetic;
+    const isDup = (w) => { const d = role.get(w.id)?.duplicateOf; return !!d && d !== w.id && (works.some((o) => o.id === d) || home.pages.some((p) => p.id === d)); };
+    const junk = (w) => !synthetic(w) && role.has(w.id) && (JUNK.has(role.get(w.id).role) || isDup(w));
+    // (Never an empty import: when everything would go, the plan is set aside.)
+    if (works.some((w) => w.media.length && !junk(w))) {
+      for (let i = works.length - 1; i >= 0; i--) if (junk(works[i])) { dropped.push(works[i].id); works.splice(i, 1); }
+      // About, CV, contact and press are pages of words, whatever pictures they carry.
+      for (let i = works.length - 1; i >= 0; i--) {
+        const w = works[i];
+        if (synthetic(w) || !['about', 'contact', 'cv', 'press'].includes(role.get(w.id)?.role)) continue;
+        works.splice(i, 1);
+        const words = [...(w.text || []), ...(w.details || []).map((d) => `${d.label}: ${d.value}`)];
+        if (words.length && !home.pages.some((p) => p.id === w.id)) home.pages.push({ id: w.id, title: w.title, blocks: words.map((t) => ({ type: 'text', text: t })) });
+      }
+      // The page of one artwork whose pictures a body of work already shows is part of it.
+      const keysOf = (w) => new Set((pageById.get(w.id)?.media || []).map((m) => m.key));
+      for (let i = works.length - 1; i >= 0; i--) {
+        const w = works[i];
+        if (role.get(w.id)?.role !== 'work') continue;
+        const mine = keysOf(w);
+        if (mine.size && works.some((o) => o !== w && role.get(o.id)?.role !== 'work' && [...mine].every((k) => keysOf(o).has(k)))) { dropped.push(w.id); works.splice(i, 1); }
+      }
+      // On show: what the site shows. (Only when the plan finds a portfolio at all.)
+      // (The home page's own gallery counts: some sites show their work only there.)
+      if (works.some((w) => (role.get(w.id)?.portfolio || synthetic(w)) && w.media.length)) {
+        // (The page of a single artwork, reached only from its series, stays a draft: the series shows it.)
+        const reach = await readJson(path.join(extractDir, 'reach.json')).catch(() => null);
+        const direct = reach ? new Set([...reach.menu, ...reach.home]) : null;
+        const others = works.filter((w) => (synthetic(w) || (role.get(w.id)?.portfolio && role.get(w.id)?.role !== 'work')) && w.media.length).length;
+        for (const w of works) {
+          const r = role.get(w.id);
+          if (!r || synthetic(w)) continue;
+          // (Only when a series on show already holds most of its pictures: else its page is where they are.)
+          const mine = (pageById.get(w.id)?.media || []).map((m) => m.key);
+          const shownElsewhere = mine.length && works.some((o) => o !== w && role.get(o.id)?.role !== 'work' && role.get(o.id)?.portfolio && mine.filter((k) => (pageById.get(o.id)?.media || []).some((m) => m.key === k)).length >= mine.length * 0.7);
+          w.visible = !!r.portfolio && !(r.role === 'work' && direct && !direct.has(w.id) && others >= 2 && shownElsewhere);
+        }
+        // What a visitor can reach, following links from the home page and the menu. A body of work
+        // only an unlinked archive page leads to is a draft. (Only when the links were read well
+        // enough to reach some of the work, so a menu the crawl could not read hides nothing.)
+        // What the home page itself shows is on show, whatever links to it: a hidden page holding
+        // most of the home page's pictures (a Format site whose home is its first gallery) is that gallery.
+        if (reach?.homeMedia?.length >= 4) {
+          const hk = new Set(reach.homeMedia);
+          for (const w of works) {
+            if (w.visible !== false || synthetic(w) || JUNK.has(role.get(w.id)?.role)) continue;
+            const keys = (pageById.get(w.id)?.media || []).map((m) => m.key);
+            const both = keys.filter((k) => hk.has(k)).length;
+            if (both >= 4 && both >= keys.length * 0.6 && both >= hk.size * 0.5) { w.visible = true; direct?.add(w.id); console.log(`assemble: ${w.id} holds the home page's own pictures: on show`); }
+          }
+        }
+        if (reach) {
+          const linksOf = new Map(pages.map((p) => [p.id, (p.links || []).map((l) => idForHref(l.href, origin)).filter(Boolean)]));
+          // (The site's own pages of words, an Information page opened by a script, are on the site too.)
+          const start = [...new Set([...direct, ...home.pages.map((p) => p.id)])];
+          const seen = new Set(start), queue = [...start];
+          while (queue.length) for (const id of linksOf.get(queue.shift()) || []) if (!seen.has(id)) { seen.add(id); queue.push(id); }
+          const shownNow = works.filter((w) => w.visible !== false && w.media.length);
+          const reachable = shownNow.filter((w) => synthetic(w) || seen.has(w.id));
+          if (direct.size >= 2 && reachable.filter((w) => !synthetic(w)).length >= 1) {
+            const cut = shownNow.filter((w) => !reachable.includes(w));
+            for (const w of cut) w.visible = false;
+            if (cut.length) console.log(`assemble: ${cut.length} works no link leads to are drafts (${cut.slice(0, 8).map((w) => w.id).join(', ')})`);
+          }
+        }
+      }
+    }
+    // An about, CV, contact or press page that nothing else picked up is still the artist's page.
+    for (const r of plan.pages) {
+      if (!['about', 'contact', 'cv', 'press'].includes(r.role) || (r.duplicateOf && r.duplicateOf !== r.id)) continue;
+      if (home.pages.some((p) => p.id === r.id) || works.some((w) => w.id === r.id)) continue;
+      const pg = pageById.get(r.id);
+      const d = details.get(r.id);
+      const words = d?.text?.length ? [...d.text, ...(d.details || []).map((x) => `${x.label}: ${x.value}`)] : null;
+      const blocks = words ? words.map((t) => ({ type: 'text', text: t })) : (pg?.texts || []).filter((t) => t.text.trim().length > 1).map((t) => (t.href ? { type: 'links', items: [{ text: t.text.trim(), href: t.href }] } : { type: 'text', text: t.text }));
+      if (blocks.length) home.pages.push({ id: r.id, title: d?.title || pg?.heading || (pg?.title || '').split(/\s[–—|-]\s/)[0].trim() || r.id, blocks });
+    }
+    home.pages = home.pages.filter((p) => { const r = role.get(p.id); const d = r?.duplicateOf; if (r && (JUNK.has(r.role) || (d && d !== p.id && (home.pages.some((q) => q.id === d) || works.some((o) => o.id === d))))) { dropped.push(p.id); return false; } return true; });
+  }
+  // A page whose pictures are mostly the covers of other works, each linking on, is an index of
+  // them ("Commercial Work", "Personal Work"), not a body of work: it becomes the section they sit in.
+  {
+    const owner = new Map();
+    for (const [id, list] of Object.entries(covers || {})) for (const c of list) if (!owner.has(c.key)) owner.set(c.key, id);
+    const ids = new Set(works.map((w) => w.id));
+    home.sections ||= [];
+    for (let i = works.length - 1; i >= 0; i--) {
+      const w = works[i];
+      const pg = pageById.get(w.id);
+      if (!pg || pg.synthetic || pg.media.length < 4) continue;
+      const listed = [...new Set(pg.media.map((m) => owner.get(m.key)).filter((o) => o && o !== w.id && ids.has(o)))];
+      const coverShare = pg.media.filter((m) => owner.has(m.key) && owner.get(m.key) !== w.id).length / pg.media.length;
+      // (A "more work" strip of three or four under a project does not make it an index; nor does a
+      // gallery whose pictures open single-artwork pages kept as drafts: those pictures are the work.)
+      const onShow = listed.filter((o) => works.find((x) => x.id === o)?.visible !== false);
+      if (onShow.length < 3 || onShow.length < listed.length * 0.6 || coverShare < 0.4 || (listed.length < 8 && coverShare < 0.7)) continue;
+      if (!home.sections.some((x) => x.id === w.id)) home.sections.push({ id: w.id, title: w.title });
+      for (const o of listed) { const ow = works.find((x) => x.id === o); if (ow && !ow.section) ow.section = w.id; }
+      works.splice(i, 1);
+      console.log(`assemble: ${w.id} lists ${listed.length} works by their covers: a section, not a work`);
+    }
+  }
+  // A title that reads as a sentence ("Made at the Women's Studio Workshop.", "To see the
+  // collection") is a caption the model took for a name; the site's own link to the page names it.
+  {
+    const PAGER = /^(view|see|read|learn|enter|open|more|click|details|project|prev|previous|next|older|newer|back|forward|home|menu|ig|shop|buy)\b|[→←]/i;
+    const named = new Map();
+    for (const q of pages) for (const l of q.links || []) {
+      const id = idForHref(l.href, origin);
+      const t = (l.text || '').trim();
+      if (id && id !== q.id && t.length >= 2 && t.length <= 40 && !PAGER.test(t) && !t.includes('\n') && !named.has(id)) named.set(id, t);
+    }
+    const wordy = (t) => t.length > 42 || /[.!?]$/.test(t) || /^(to|for|click|see|made|this|these|a|an|the following)\s/i.test(t) && t.split(/\s+/).length >= 5;
+    for (const w of works) if (w.title && wordy(w.title) && named.has(w.id) && named.get(w.id).toLowerCase() !== w.title.toLowerCase()) w.title = named.get(w.id);
+    // A date for a title ("2024", "2022 - ongoing") is the year: the page's own name is in its browser title.
+    const DATE = /^\(?(19|20)\d{2}(\s*[–—-]\s*((19|20)?\d{2}|ongoing|present|now|today))?\)?$/i;
+    for (const w of works) {
+      if (!DATE.test((w.title || '').trim())) continue;
+      const fromTitle = (pageById.get(w.id)?.title || '').split(/\s[–—|-]\s/)[0].trim();
+      const name = fromTitle && !DATE.test(fromTitle) && fromTitle.length <= 70 ? fromTitle : named.get(w.id);
+      if (name && !DATE.test(name)) { w.year ||= w.title.trim(); w.title = name; }
+    }
+    // One title on several works ("Portfolio of Bay Area-based Product Designer") is the site's, not theirs:
+    // each takes the link that leads to it, else a name made from its address ("other-work-digital" → "Digital").
+    const count = new Map();
+    for (const w of works) if (w.title) count.set(w.title.trim().toLowerCase(), (count.get(w.title.trim().toLowerCase()) || 0) + 1);
+    const fromId = (id) => { const parts = id.replace(/\d+$/, '').split('-').filter(Boolean); const tail = parts.slice(-Math.min(2, parts.length)).filter((x) => !/^(work|works|other|page|gallery|copy)$/i.test(x)); const t = (tail.length ? tail : parts).join(' '); return t.charAt(0).toUpperCase() + t.slice(1); };
+    for (const w of works) {
+      if (!w.title || count.get(w.title.trim().toLowerCase()) < 2 || w.synthetic) continue;
+      const linkName = named.get(w.id);
+      w.title = linkName && count.get(linkName.toLowerCase()) == null ? linkName : fromId(w.id);
+    }
+  }
+  // A page kept as a body of work is not also a section of others (a project page with a
+  // "more work" strip is not an index); its works go back to no section.
+  if (home.sections?.length) {
+    const workIds = new Set(works.map((w) => w.id));
+    const gone = new Set(home.sections.filter((x) => workIds.has(x.id)).map((x) => x.id));
+    if (gone.size) {
+      home.sections = home.sections.filter((x) => !gone.has(x.id));
+      for (const w of works) if (gone.has(w.section)) w.section = '';
+    }
+  }
+  // The home page's own words are its introduction, not a page called Home.
+  home.pages = home.pages.filter((p) => !/^(home|index|homepage)$/i.test(p.id));
+  // A "page" the model made of a part of the home page (a cookie notice, a banner, a welcome
+  // line, a panel of project links) has no address of its own; only an about, contact or CV keeps one.
+  home.pages = home.pages.filter((p) => {
+    if (pageById.has(p.id) && !pageById.get(p.id).synthetic) return true;
+    const keep = /about|bio|contact|info|cv|resume|statement|press|exhibition|news|clients|teaching/i.test(`${p.id} ${p.title}`) && !/cookie|banner|caption|welcome|panel/i.test(`${p.id} ${p.title}`);
+    if (!keep) { dropped.push(p.id); console.log(`assemble: left out "${p.title}", a part of the home page, not a page`); }
+    return keep;
+  });
+  if (plan?.pages?.length) {
+    console.log(`assemble: plan dropped ${dropped.length} pages (${dropped.slice(0, 12).join(', ')}${dropped.length > 12 ? ', …' : ''})`);
+  }
 
   let done = 0;
   const queue = [...jobs];
@@ -772,11 +1038,13 @@ async function assemble() {
 
   // Pages of words that other pages link to (a CV in the header) are pages, even when the index never names them.
   {
-    const named = new Set([...home.pages.map((p) => p.id), ...works.map((w) => w.id), ...(home.skip || [])]);
+    const named = new Set([...home.pages.map((p) => p.id), ...works.map((w) => w.id), ...(home.skip || []), ...dropped]);
     const inbound = new Map();
     for (const p of pages) for (const id of new Set((p.links || []).map((l) => idForHref(l.href, origin)).filter((id) => id && id !== p.id))) inbound.set(id, (inbound.get(id) || 0) + 1);
     for (const p of pages) {
       if (named.has(p.id) || p.media.length || p.synthetic || (inbound.get(p.id) || 0) < 2) continue;
+      // (Not a page the plan judged a shop, a booking list, a blog or a placeholder.)
+      if (['shop', 'blog', 'events', 'services', 'legal', 'placeholder'].includes(plan?.pages?.find((x) => x.id === p.id)?.role)) continue;
       const words = p.texts.filter((t) => !t.href || /^https?:|^mailto:/.test(t.href));
       if (words.reduce((n, t) => n + t.text.length, 0) < 200) continue;
       // Builder template filler ("Blog Post Title One", "It all begins with an idea") is no one's page.
@@ -791,7 +1059,7 @@ async function assemble() {
   const content = {
     site: { title: home.site.title, ownerName: home.site.ownerName, favicon: home.site.favicon || undefined, description: '', lang: home.site.lang || 'en', intro: home.site.intro, email: home.site.email, links: home.site.links, footer: home.site.footer, layout: home.layout || undefined,
       ...(home.site.cover ? { cover: mediaFor('site', home.site.cover, 'cover'), enter: home.site.enter || undefined } : {}) },
-    sections: home.sections, works, pages: home.pages,
+    sections: home.sections, works, pages: home.pages, ...(dropped.length ? { dropped } : {}),
   };
   // Stale local copies would otherwise linger when switching media modes.
   if (remoteMedia) await rm(path.join(siteDir, 'public', 'media'), { recursive: true, force: true });

@@ -58,7 +58,7 @@ const node = (script, ...a) => {
 const rgb = (c) => (c || '').match(/[\d.]+/g)?.slice(0, 3).map(Number) || [255, 255, 255];
 const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-const fontKind = (f) => (/mono|courier/i.test(f?.used || '') || /mono/i.test(f?.original || '') ? 'mono' : /garamond|fraunces|serif/i.test(f?.used || '') && !/sans/i.test(f?.used || '') ? 'serif' : 'sans');
+const fontKind = (f) => (/mono|courier|cousine/i.test(f?.used || '') || /mono/i.test(f?.original || '') ? 'mono' : /garamond|fraunces|serif|tinos|gelasio/i.test(f?.used || '') && !/sans/i.test(f?.used || '') ? 'serif' : 'sans');
 const pxOf = (v) => parseFloat(v) || 0;
 
 export function designFrom(theme, bio) {
@@ -127,9 +127,22 @@ export function splitByPattern(caption) {
   return r;
 }
 
-async function splitCaptions(items) {
+// (The model's answers are kept beside the run, so a re-run asks only about captions it has not seen.)
+async function splitCaptions(items, cacheFile = null) {
   const res = items.map((c) => splitByPattern(c));
   if (!useModel || !items.length) return res;
+  const cache = cacheFile ? await readJson(cacheFile).catch(() => ({})) : {};
+  const todo = [];
+  items.forEach((c, i) => { if (cache[c]) res[i] = cache[c]; else todo.push(i); });
+  if (!todo.length) return res;
+  const fresh = await splitCaptionsByModel(todo.map((i) => items[i]));
+  todo.forEach((i, k) => { if (fresh[k]) { res[i] = fresh[k]; cache[items[i]] = fresh[k]; } });
+  if (cacheFile && fresh.some(Boolean)) await writeFile(cacheFile, JSON.stringify(cache)).catch(() => {});
+  return res;
+}
+// The model's split of each caption, or null where it gave none.
+async function splitCaptionsByModel(items) {
+  const res = items.map(() => null);
   const SCHEMA = { type: 'object', additionalProperties: false, required: ['items'], properties: { items: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['i', 'title', 'year', 'size', 'material'], properties: {
     i: { type: 'integer' }, title: { type: 'string', description: 'The work\'s title, exactly as written. Empty if the caption gives none.' },
     year: { type: 'string' }, size: { type: 'string', description: 'Dimensions exactly as written, e.g. "120 × 150 cm"' },
@@ -187,10 +200,18 @@ async function lookFrom(theme, projects, sections, content, { works, pages, arra
   const read = await readJson(path.join(run, 'extract', 'pages.json')).catch(() => ({ pages: [] }));
   const real = read.pages.filter((p) => !p.synthetic && p.media?.length);
   const panel = real.length >= 2 && real.filter((p) => p.hasPanel).length >= real.length * 0.6;
-  let gallery = read.pages.find((p) => p.synthetic && ['stack', 'strip'].includes(p.gallery) && projects.some((pr) => pr.id === slugify(p.id)));
+  let gallery = read.pages.find((p) => p.synthetic && ['stack', 'strip', 'slideshow'].includes(p.gallery) && projects.some((pr) => pr.id === slugify(p.id) && !pr.hidden));
   // A home page that shows one project's own pictures, as its page does, is that page.
-  // (So is a home strip of pictures: it is drawn the way the site draws a work.)
-  let mirror = gallery?.gallery === 'strip' && d.work?.media === 'strip';
+  // (So is a home strip or slideshow of pictures: it is drawn the way the site draws a work.)
+  let mirror = (gallery?.gallery === 'strip' && d.work?.media === 'strip') || (gallery?.gallery === 'slideshow' && d.work?.media === 'slideshow');
+  // A site with one body of work on show opens on it: its pictures, not a grid of one tile.
+  if (!gallery && !d.stage && !(content.site.cover?.src && /^(hero|cover)$/.test(content.site.layout || ''))) {
+    const shown = projects.filter((pr) => !pr.hidden);
+    // (Not when works on their own are on show beside it: the home lists them.)
+    const loose = works.some((w) => !w.project && !w.hidden && !w.featured);
+    const only = shown.length === 1 && !loose ? read.pages.find((p) => slugify(p.id) === shown[0].id) : null;
+    if (only) { gallery = only; mirror = true; }
+  }
   if (!gallery && read.home) {
     const dom = await readJson(path.join(run, 'crawl', read.home, 'dom-desktop.json')).catch(() => null);
     const keys = new Set((dom?.nodes || []).filter((n) => ['img', 'video'].includes(n.tag) && n.src && !n.hidden && n.rect.w >= 200).map((n) => (n.tag === 'img' ? imageKey(n.src) : n.src)));
@@ -211,7 +232,8 @@ async function lookFrom(theme, projects, sections, content, { works, pages, arra
     if (href === '/') return { to: 'home' };
     if (href === '/~index/') return { to: 'index' };
     const sec = href.match(/^\/#(.+)$/)?.[1];
-    if (sec) return has(sections, sec) ? { to: 'section', id: sec } : undefined;
+    // (A section with nothing on show in it, a shop left out of the import, is not a place to go.)
+    if (sec) return has(sections, sec) && projects.some((pr) => pr.section === sec && !pr.hidden) ? { to: 'section', id: sec } : undefined;
     const raw = href.replace(/^\/|\/$/g, ''), id = slugify(raw);
     if (id === homeProject) return { to: 'home' };
     if (has(projects, id)) return { to: 'project', id };
@@ -224,9 +246,15 @@ async function lookFrom(theme, projects, sections, content, { works, pages, arra
   };
 
   const menu = [];
-  for (const m of content.site.menu || []) {
-    const t = m.action ? { to: 'action', action: m.action } : target(m.href);
+  const srcMenu = content.site.menu || [];
+  for (const [i, m] of srcMenu.entries()) {
+    let t = m.action ? { to: 'action', action: m.action } : target(m.href);
+    // (A "Works" or "Index" heading with nothing under it opens the index of the work: on the copy, the home page.)
+    if (t === null && !m.level && !srcMenu[i + 1]?.level && /^(works?|index|projects?|portfolio|archive)$/i.test((m.label || '').trim())) t = { to: 'home' };
     if (t === undefined) continue;
+    // (A separator ("—", "/"), a cart count ("0"; a year is an entry), or a link already in the menu (the phone menu's copy of it) is not an entry.)
+    if (!m.image && !/\p{L}|\d{2,}/u.test(m.label || '')) continue;
+    if (menu.some((x) => x.label === m.label && JSON.stringify(x.target) === JSON.stringify(t))) continue;
     const image = m.image ? await picture(m.image.src, m.image.width, m.image.height, m.label) : null;
     menu.push({ label: m.label, target: t, ...(m.level ? { level: m.level } : {}), ...(m.tucked ? { tucked: true } : {}), ...(m.gap ? { gap: true } : {}), ...(m.active ? { active: true } : {}), ...(image ? { image } : {}) });
   }
@@ -254,9 +282,11 @@ async function lookFrom(theme, projects, sections, content, { works, pages, arra
       nav: { ...d.nav, group: !!d.nav?.listWorks && sections.length > 0 },
       logo,
       // The original's own menu, entry by entry, when it could be read.
-      menu: menu.length >= 2 ? menu : null,
+      menu: menu.length >= 1 ? menu : null,
       // How the home page starts: one composed screen, a project's pictures, one picture, or the grid.
       home: stage ? 'stage' : gallery ? 'gallery' : content.site.cover?.src && /^(hero|cover)$/.test(content.site.layout || '') ? 'cover' : 'grid',
+      // (A home strip or slideshow stays one, whatever the project pages do.)
+      homeMedia: gallery?.synthetic && ['strip', 'slideshow'].includes(gallery.gallery) ? gallery.gallery : null,
       stage, homeProject, mirror, cover: content.site.cover?.src ? 'home-cover' : null,
       // (Column places are by the original's ids; the rebuilt ones are slugs of them.)
       grid: { ...(d.grid || {}), ...(d.grid?.place ? { place: Object.fromEntries(Object.entries(d.grid.place).map(([id, c]) => [slugify(id), c])) } : {}) },
@@ -270,6 +300,18 @@ async function lookFrom(theme, projects, sections, content, { works, pages, arra
 
 // ---------- convert ----------
 // Icon links ("︎") get the service's name.
+// The still picture YouTube or Vimeo shows for a video, from its player address.
+async function videoStill(src) {
+  const yt = src.match(/(?:youtube(?:-nocookie)?\.com\/(?:embed\/|watch\?v=|v\/|shorts\/)|youtu\.be\/)([\w-]{11})/)?.[1];
+  if (yt) return `https://i.ytimg.com/vi/${yt}/hqdefault.jpg`;
+  const vm = src.match(/vimeo\.com\/(?:video\/)?(\d+)/)?.[1];
+  if (!vm) return null;
+  try {
+    const r = await fetch(`https://vimeo.com/api/oembed.json?url=${encodeURIComponent(`https://vimeo.com/${vm}`)}&width=1280`, { signal: AbortSignal.timeout(10000) });
+    return r.ok ? (await r.json()).thumbnail_url || null : null;
+  } catch { return null; }
+}
+
 const SERVICES = { instagram: 'Instagram', behance: 'Behance', linkedin: 'LinkedIn', twitter: 'Twitter', x: 'X', facebook: 'Facebook', vimeo: 'Vimeo', youtube: 'YouTube', tiktok: 'TikTok', pinterest: 'Pinterest', dribbble: 'Dribbble', tumblr: 'Tumblr', substack: 'Substack', etsy: 'Etsy', bsky: 'Bluesky', threads: 'Threads', are: 'Are.na', github: 'GitHub', spotify: 'Spotify', soundcloud: 'SoundCloud' };
 const safeHost = (u) => { try { return new URL(u).hostname; } catch { return ''; } };
 function labelFor(l) {
@@ -322,7 +364,7 @@ async function convert(theme) {
     if (m.type === 'image') pics.push({ work: w, src: m.src });
     else if (m.poster) pics.push({ work: w, src: m.poster });
     else w.photo = { id: `photo_${id}`, uri: m.src, width: m.width || 16, height: m.height || 9 };
-    if (/^(copyright|©|\(c\))/i.test(w.caption.trim())) w.caption = '';
+    if (/^(copyright|©|\(c\))|\b(powered by|made with|built with|created with)\s+(adobe|squarespace|cargo|wix|format|pixpa|wordpress|webflow|carbonmade|smugmug)/i.test(w.caption.trim())) w.caption = '';
     if (w.caption) captions.push({ work: w, text: w.caption });
     return w;
   };
@@ -339,19 +381,26 @@ async function convert(theme) {
   // "Publications - Seif Kousmate": the site's name after a title is the browser title, not the title.
   const nameTail = name ? new RegExp(`\\s+[-–—|·:]\\s+${name.replace(/[.*+?^${}()|[\]\\]/g, (c) => '\\' + c)}$`, 'i') : null;
   if (nameTail) for (const x of [...content.works, ...pages]) if (x.title && nameTail.test(x.title)) x.title = x.title.replace(nameTail, '').trim();
+  // The same words after a bar on several titles ("Greenland | zarialynn") are a signature, not part of each title.
+  {
+    const TAIL = /\s+[|–—·]\s+([^|–—·]{2,40})$/;
+    const tails = new Map();
+    for (const x of content.works) { const t = (x.title || '').match(TAIL)?.[1]?.trim().toLowerCase(); if (t) tails.set(t, (tails.get(t) || 0) + 1); }
+    for (const x of [...content.works, ...pages]) { const m = (x.title || '').match(TAIL); if (m && (tails.get(m[1].trim().toLowerCase()) || 0) >= 3) x.title = x.title.slice(0, m.index).trim(); }
+  }
   for (const p of content.works) {
     const media = (p.media || []).filter((m) => m.src && !m.missing && !furniture(m.src));
     const id = slugify(p.id);
     if (!media.length) {
       // Words and no pictures: a page, not a project.
       // (The home page listed as a work, its picture being the logo, is neither.)
-      if (p.text?.length && !/^(home|index)$/i.test((p.title || '').trim())) pages.push({ id, title: p.title, blocks: p.text.map((t) => ({ type: 'text', text: t })) });
+      if (p.text?.length && !/^(home|index)$/i.test((p.title || '').trim()) && !pages.some((x) => x.id === id)) pages.push({ id, title: p.title, blocks: p.text.map((t) => ({ type: 'text', text: t })) });
       continue;
     }
     // A menu that numbers its projects ("1", "2"): the page's own first line is the title.
     if (/^\d{1,3}$/.test(p.title) && p.text?.[0] && p.text[0].length <= 60) { p.title = p.text[0].replace(/^[<\[(]|[>\])]$/g, '').trim(); p.text = p.text.slice(1); }
     // "Away from the dreamland I 2016-2019": the year goes in its own field.
-    { const ty = (p.title || '').match(/\s+(?:[I|/·–—-]\s+)?\(?((?:1[89]|20)\d{2}(?:\s*[–-]\s*(?:1[89]|20)?\d{2})?)\)?$/); if (ty && ty.index > 0) { p.year ||= ty[1].replace(/\s+/g, ''); p.title = p.title.slice(0, ty.index).replace(/[\s,;:–—-]+$/, '').trim(); } }
+    { const ty = (p.title || '').match(/\s+(?:[I|/·–—-]\s+)?\(?((?:1[89]|20)\d{2}(?:\s*[–-]\s*(?:1[89]|20)?\d{2})?)\)?$/); if (ty && ty.index > 0 && !/^\s*(1[89]|20)\d{2}[\s,;:–—-]*$/.test(p.title.slice(0, ty.index))) { p.year ||= ty[1].replace(/\s+/g, ''); p.title = p.title.slice(0, ty.index).replace(/[\s,;:–—-]+$/, '').trim(); } }
     // The page repeating its own title as its first line is not part of the statement.
     const plain = (t) => (t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
     if (p.text?.[0] && plain(p.text[0]) && plain(p.title).includes(plain(p.text[0]))) p.text = p.text.slice(1);
@@ -370,7 +419,7 @@ async function convert(theme) {
     const base = { title: p.title, year: p.year, material: detail(p, /medium|material|technique|media/i), size: detail(p, /size|dimension/i), hidden: p.visible === false };
     // An About or Bio page with a portrait is a text page; the home page listed as a work is not one.
     if (/^(bio|biography|about|info|information|cv|resume|contact|statement)$/i.test(p.title.trim()) && (p.text || []).length) {
-      pages.push({ id, title: p.title.trim().replace(/^./, (c) => c.toUpperCase()).replace(/^(\w)(\w+)$/, (m, a, b) => a + (b === b.toUpperCase() ? b.toLowerCase() : b)), blocks: p.text.map((t) => ({ type: 'text', text: t })) });
+      if (!pages.some((x) => x.id === id)) pages.push({ id, title: p.title.trim().replace(/^./, (c) => c.toUpperCase()).replace(/^(\w)(\w+)$/, (m, a, b) => a + (b === b.toUpperCase() ? b.toLowerCase() : b)), blocks: p.text.map((t) => ({ type: 'text', text: t })) });
       continue;
     }
     if (/^(home|index)$/i.test(p.title.trim()) && media.length === 1) continue;
@@ -403,7 +452,10 @@ async function convert(theme) {
   const keysOf = (pr) => new Set(pr.works.map((id) => pics.find((x) => x.work.id === id)?.src).filter(Boolean).map(imageKey));
   for (const pr of [...projects]) {
     const mine = keysOf(pr);
-    if (mine.size && projects.some((o) => o !== pr && (o.works.length > pr.works.length || headings.has(pr.id.replace(/-\d+$/, ''))) && [...mine].every((k) => keysOf(o).has(k)))) {
+    // (Two with the very same pictures: the one the import named itself goes, else the later one.)
+    const ours = (x) => /^(work|selected-work|home-gallery|home-work)$/.test(x.id);
+    const same = (o) => o.works.length === pr.works.length && (ours(pr) ? !ours(o) : !ours(o) && projects.indexOf(o) < projects.indexOf(pr));
+    if (mine.size && projects.some((o) => o !== pr && (o.works.length > pr.works.length || same(o) || headings.has(pr.id.replace(/-\d+$/, ''))) && [...mine].every((k) => keysOf(o).has(k)))) {
       projects.splice(projects.indexOf(pr), 1);
       home.splice(home.indexOf(pr.id), 1);
       for (let i = works.length - 1; i >= 0; i--) if (works[i].project === pr.id) { const j = pics.findIndex((x) => x.work === works[i]); if (j >= 0) pics.splice(j, 1); works.splice(i, 1); }
@@ -445,9 +497,17 @@ async function convert(theme) {
   }
 
   // Captions -> fields. A work that is a project's only picture keeps the project's own.
-  const split = await step(`split ${captions.length} captions${useModel ? ' (model)' : ''}`, () => splitCaptions(captions.map((c) => c.text)));
+  const split = await step(`split ${captions.length} captions${useModel ? ' (model)' : ''}`, () => splitCaptions(captions.map((c) => c.text), path.join(run, 'extract', 'captions.output.json')));
   captions.forEach((c, i) => { for (const k of ['title', 'year', 'size', 'material']) if (split[i][k] && !c.work[k]) c.work[k] = split[i][k]; });
 
+  // A video from YouTube or Vimeo with no picture of its own gets the still those sites show for it.
+  const bare = works.filter((w) => w.kind !== 'image' && w.src && w.photo?.uri === w.src);
+  if (bare.length) await step(`find stills for ${bare.length} videos`, () => pool(bare, 6, async (w) => {
+    const still = await videoStill(w.src);
+    if (still) pics.push({ work: w, src: still });
+  }));
+  // (A widget that is not a video, a feed of posts, has nothing to show here.)
+  for (const w of bare) if (w.kind === 'embed' && !/(youtube|youtu\.be|vimeo|soundcloud|spotify|bandcamp)/.test(w.src) && !pics.some((p) => p.work === w)) { w.hidden = true; w.onSite = false; }
   const saved = await step(`save ${pics.length} pictures`, () => pool(pics, 8, (p) => savePicture(p.src)));
   let lost = 0;
   pics.forEach((p, i) => { if (saved[i]) p.work.photo = { id: `photo_${p.work.id}`, ...saved[i] }; else lost++; });

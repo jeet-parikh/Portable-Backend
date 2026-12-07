@@ -43,10 +43,23 @@ const flag = (name, dflt) => {
 };
 // People paste "site.com" when the site lives at "www.site.com" (or http vs
 // https). Follow the redirect once so every link on the site counts as internal.
-const origin = await fetch(startUrl, { redirect: 'follow', signal: AbortSignal.timeout(8000), headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36' } })
-  .then((r) => new URL(r.url).origin, () => new URL(startUrl).origin);
+// (A bare domain that does not answer often lives at www., and the other way round.)
+const probe = (u) => fetch(u, { redirect: 'follow', signal: AbortSignal.timeout(10000), headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36' } }).then((r) => new URL(r.url).origin, () => null);
+const origin = await (async () => {
+  const first = await probe(startUrl);
+  // (A Cargo site on its own domain sends visitors there in script, not by a redirect: its own domain is the site.)
+  if (first && /\.cargo\.site$/.test(new URL(first).hostname)) {
+    const html = await fetch(first + '/', { signal: AbortSignal.timeout(10000) }).then((r) => r.text(), () => '');
+    const direct = html.match(/"direct_link":"(https?:\/\/[^"]+)"/)?.[1]?.replace(/\\\//g, '/');
+    if (direct && new URL(direct).hostname !== new URL(first).hostname) { const moved = await probe(direct); if (moved) return moved; }
+  }
+  if (first) return first;
+  const u = new URL(startUrl);
+  u.hostname = u.hostname.startsWith('www.') ? u.hostname.slice(4) : `www.${u.hostname}`;
+  return (await probe(u.href)) || new URL(startUrl).origin;
+})();
 const host = new URL(startUrl).host.replace(/^www\./, '');
-const maxPages = Number(flag('--max-pages', 80));
+const maxPages = Number(flag('--max-pages', 100));
 // --fast: full capture for the first page and a few samples, content-only for the rest.
 const contentOnly = args.includes('--content-only'); // every page content-only: the quickest pass
 const fast = contentOnly || args.includes('--fast');
@@ -176,6 +189,33 @@ function snapshotDom() {
   for (const d of shut) d.open = true;
   const inShut = (el) => shut.some((d) => d !== el && d.contains(el) && !(el.tagName === 'SUMMARY' && el.parentElement === d) && !el.closest('summary'));
   const consumed = new WeakSet();
+  // The address of a picture that has not loaded (lazy, off to the side, a slide not
+  // showing): the largest candidate in its srcset, else the first lazy-loading attribute.
+  const placeholder = (u) => !u || u.startsWith('data:') || /^about:/.test(u);
+  const bestSrc = (el) => {
+    const set = el.getAttribute('data-srcset') || el.getAttribute('srcset') || el.closest('picture')?.querySelector('source')?.getAttribute('srcset') || el.closest('picture')?.querySelector('source')?.getAttribute('data-srcset') || '';
+    let best = null, bw = -1;
+    // (Candidates are split on a comma followed by a space: some hosts put commas inside their addresses.)
+    for (const part of set.split(/,\s+/)) {
+      const [u, d] = part.trim().split(/\s+/);
+      const w = parseFloat(d) || 0;
+      if (!placeholder(u) && w > bw) { best = u; bw = w; }
+    }
+    const attr = ['data-src', 'data-image', 'data-original', 'data-lazy-src', 'data-lazy', 'data-full', 'data-zoom-src', 'data-hi-res', 'src'].map((a) => el.getAttribute(a)).find((u) => !placeholder(u));
+    const u = best || attr;
+    try { return u ? new URL(u, location.href).href : null; } catch { return null; }
+  };
+  const largeInSet = (el) => {
+    const set = el.getAttribute('srcset') || el.getAttribute('data-srcset') || '';
+    let best = null, bw = 0;
+    for (const part of set.split(/,\s+/)) {
+      const [u, d] = part.trim().split(/\s+/);
+      const w = /w$/.test(d || '') ? parseFloat(d) : 0;
+      if (!placeholder(u) && w > bw) { best = u; bw = w; }
+    }
+    if (!best || bw < 1000) return null;
+    try { return new URL(best, location.href).href; } catch { return null; }
+  };
   const isInline = (c) => getComputedStyle(c).display === 'inline' && !['IMG', 'VIDEO', 'IFRAME', 'SVG'].includes(c.tagName.toUpperCase()) && [...c.children].every((g) => g.tagName === 'BR' || isInline(g));
   const all = [];
   const walk = (root) => {
@@ -251,7 +291,8 @@ function snapshotDom() {
       node.style = Object.fromEntries(STYLE_KEYS.map((k) => [k, cs[k]]));
     }
     if (tag === 'img') {
-      node.src = el.__ptSrc || el.currentSrc || el.src;
+      // (A large size in its srcset beats the small one shown in a grid: some hosts sign each size, so it cannot be asked for later.)
+      node.src = el.__ptSrc || largeInSet(el) || (!placeholder(el.currentSrc) && el.currentSrc) || (!placeholder(el.src) && el.src) || bestSrc(el) || '';
       node.alt = el.alt || '';
       node.natural = { w: Number(el.getAttribute('width')) || el.naturalWidth, h: Number(el.getAttribute('height')) || el.naturalHeight };
       node.objectFit = cs.objectFit;
@@ -265,7 +306,7 @@ function snapshotDom() {
       if (el.closest('svg') !== el) continue;
       node.svg = el.outerHTML.slice(0, 4000);
     }
-    if (bgImage) node.backgroundImage = bgImage.slice(0, 500);
+    if (bgImage) { node.backgroundImage = bgImage.slice(0, 500); const tile = parseFloat(cs.backgroundSize); if (!/no-repeat/.test(cs.backgroundRepeat) && tile > 0 && tile <= 300 && (r.width > tile * 2 || r.height > tile * 2)) node.bgTiled = true; }
     // Words laid between pictures or other blocks inside one element (a
     // caption under each picture, all in one text box) are separate pieces of
     // text, each with its own place on the page.
@@ -302,6 +343,52 @@ function snapshotDom() {
     if (nodes.length >= 2500) break;
   }
 
+  // Slides not showing: pictures in the page that are switched off, inside a visible
+  // gallery box that is showing another picture. Each takes the box's place, so the
+  // run reads as a slideshow in document order.
+  {
+    const shownImgs = all.filter((el) => el.tagName === 'IMG' && (() => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width >= 150 && r.height >= 100 && visible(el, r, cs); })());
+    const emitted = new Set(nodes.filter((n) => n.tag === 'img').map((n) => n.src));
+    let added = 0;
+    if (window.__ptSlides?.length && shownImgs.length) {
+      const lead = [...shownImgs].sort((a, b) => b.getBoundingClientRect().width * b.getBoundingClientRect().height - a.getBoundingClientRect().width * a.getBoundingClientRect().height)[0];
+      const sr = lead.getBoundingClientRect();
+      for (const p of window.__ptSlides) {
+        if (emitted.has(p.src)) continue;
+        nodes.push({ tag: 'img', rect: { x: round(sr.x + scrollX), y: round(sr.y + scrollY), w: round(sr.width), h: round(sr.height) }, src: p.src, alt: p.alt, natural: { w: p.w, h: p.h }, slide: true });
+        emitted.add(p.src);
+        added++;
+      }
+    }
+    for (const el of all) {
+      if (el.tagName !== 'IMG' || added >= 400) continue;
+      const r0 = el.getBoundingClientRect(), cs0 = getComputedStyle(el);
+      if (visible(el, r0, cs0)) continue;
+      const src = bestSrc(el);
+      if (!src || emitted.has(src)) continue;
+      // The nearest box that is on show.
+      let box = null;
+      for (let n = el.parentNode || el.host, depth = 0; n && depth < 12; n = n.parentNode || n.host, depth++) {
+        if (n.nodeType !== 1) continue;
+        const r = n.getBoundingClientRect(), cs = getComputedStyle(n);
+        if (r.width >= 1 && r.height >= 1 && cs.display !== 'none' && cs.visibility !== 'hidden') { box = n; break; }
+      }
+      if (!box || box === document.body || box === document.documentElement || ['MAIN', 'ARTICLE'].includes(box.tagName)) continue;
+      const br = box.getBoundingClientRect();
+      // A slideshow's box is about a screen in size and shows one to three pictures at a time.
+      if (br.width < 200 || br.height < 150 || br.width > innerWidth * 1.05 || br.height > innerHeight * 1.6) continue;
+      const showing = shownImgs.filter((v) => within(v, box));
+      if (!showing.length || showing.length > 3) continue;
+      const w = Number(el.getAttribute('width')) || Number((el.getAttribute('data-image-dimensions') || '').split('x')[0]) || el.naturalWidth || 0;
+      const h = Number(el.getAttribute('height')) || Number((el.getAttribute('data-image-dimensions') || '').split('x')[1]) || el.naturalHeight || 0;
+      const sr = showing[0].getBoundingClientRect();
+      const inO = overlay ? within(el, overlay) : false;
+      nodes.push({ tag: 'img', rect: inO ? { x: round(sr.x - overlayRect.x), y: round(sr.y - overlayRect.y + overlay.scrollTop), w: round(sr.width), h: round(sr.height) } : { x: round(sr.x + scrollX), y: round(sr.y + scrollY), w: round(sr.width), h: round(sr.height) }, src, alt: el.alt || '', natural: { w, h }, slide: true, ...(inO ? { inOverlay: true } : {}) });
+      emitted.add(src);
+      added++;
+    }
+  }
+
   for (const d of shut) d.open = false;
   const body = getComputedStyle(document.body);
   const html = getComputedStyle(document.documentElement);
@@ -328,6 +415,9 @@ function snapshotDom() {
         const c = document.createElement('canvas'); c.width = 160; c.height = 240;
         const ctx = c.getContext('2d', { willReadFrequently: true });
         for (const fam of families) {
+          // (A family that has not loaded would be measured in the browser's default serif.)
+          const first = fam.split(',')[0].replace(/["']/g, '').trim();
+          if (!/^(serif|sans-serif|monospace|system-ui)$/i.test(first) && ![...document.fonts].some((f) => f.status === 'loaded' && f.family.replace(/["']/g, '') === first)) continue;
           ctx.font = `160px ${fam}`;
           const mono = Math.abs(ctx.measureText('i').width - ctx.measureText('m').width) < 2;
           ctx.clearRect(0, 0, 160, 240); ctx.fillStyle = '#000'; ctx.textBaseline = 'alphabetic'; ctx.fillText('I', 30, 190);
@@ -345,6 +435,35 @@ function snapshotDom() {
     nodes,
     boxes,
     links: [...links],
+    menu: (() => {
+      // The menu as written, folders and dropdowns included: entries that only show on
+      // hover or click are in the page, switched off. Labels without a link (a folder's
+      // name) count too. Depth is how many lists deep an entry sits.
+      const out = [];
+      const roots = all.filter((el) => el.matches?.('header, nav, [role="navigation"]') && !el.parentElement?.closest('header, nav, [role="navigation"]')).slice(0, 4);
+      const seenLabel = new Set();
+      for (const root of roots) {
+        for (const el of root.querySelectorAll('a[href], button, summary, span, div, p, li')) {
+          if (out.length >= 150) break;
+          const isA = el.tagName === 'A';
+          if (!isA && (el.closest('a') || el.querySelector('a, button, li'))) continue;
+          const own = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
+          if (!isA && !own) continue;
+          const r = el.getBoundingClientRect();
+          const shown = r.width > 1 && r.height > 1 && !(() => { for (let n = el; n && n !== root.parentElement; n = n.parentElement) { const cs = getComputedStyle(n); if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) < 0.05) return true; } return false; })();
+          const text = ((shown ? el.innerText : el.textContent) || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+          if (!text && !isA) continue;
+          let depth = 0;
+          for (let n = el.parentElement; n && n !== root; n = n.parentElement) if (/^(UL|OL)$/.test(n.tagName) || /folder|dropdown|submenu|sub-menu|subnav/i.test(typeof n.className === 'string' ? n.className : '')) depth++;
+          const href = isA ? el.getAttribute('href') : null;
+          const k = `${text}|${href}|${depth}`;
+          if (seenLabel.has(k)) continue;
+          seenLabel.add(k);
+          out.push({ text, href, depth, hidden: !shown });
+        }
+      }
+      return out;
+    })(),
   };
 }
 
@@ -450,6 +569,50 @@ function installPageTools() {
         if (!pending || performance.now() - t0 > timeout) return pending;
         await new Promise((r) => setTimeout(r, 150));
       }
+    },
+    // A slideshow that loads its pictures one at a time: a counter ("1 / 9", "1 of 9")
+    // or a next control beside one large picture. Returns how many slides it says it has.
+    slideshow() {
+      const els = deepAll();
+      const vis = (e) => { const r = e.getBoundingClientRect(); const cs = getComputedStyle(e); return r.width > 1 && r.height > 1 && cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.05; };
+      let total = 0;
+      for (const e of els) {
+        if (e.children.length) continue;
+        const m = (e.textContent || '').trim().match(/^(\d{1,3})\s*(?:\/|of)\s*(\d{1,3})$/i);
+        if (m && vis(e) && Number(m[2]) > 1) total = Math.max(total, Number(m[2]));
+      }
+      const label = (e) => `${e.getAttribute('aria-label') || ''} ${e.getAttribute('title') || ''} ${typeof e.className === 'string' ? e.className : ''} ${e.id || ''}`;
+      const next = els.find((e) => {
+        if (!vis(e)) return false;
+        const t = (e.innerText || '').trim();
+        const r = e.getBoundingClientRect();
+        if (r.width > 400 || r.height > 400) return false;
+        const named = /(^|[\s_-])(next|arrow-?right|right-?arrow|forward)([\s_-]|$)|next slide|next image|nextbtn|next-button|flex-next|slick-next|swiper-button-next|sqs-gallery-controls/i.test(label(e)) || /^(next|→|›|>|❯|next\s*→)$/i.test(t);
+        if (!named) return false;
+        // Never a link to another page: only buttons and links that stay on this one.
+        if (e.tagName === 'A') { const h = e.getAttribute('href') || ''; if (h && !h.startsWith('#') && !/^javascript:/i.test(h)) return false; }
+        return true;
+      });
+      if (!next) return null;
+      next.setAttribute('data-pt-next', '1');
+      // Only worth stepping through when one large picture is showing at a time.
+      const big = els.filter((e) => e.tagName === 'IMG' && vis(e) && e.getBoundingClientRect().width >= 300 && e.getBoundingClientRect().height >= 200);
+      if (!total && big.length > 3) return null;
+      return { total, showing: big.length };
+    },
+    // The large pictures on show now, by their real address.
+    shownPictures() {
+      const out = [];
+      for (const e of deepAll()) {
+        if (e.tagName !== 'IMG') continue;
+        const r = e.getBoundingClientRect();
+        if (r.width < 300 || r.height < 200 || r.right < 0 || r.left > innerWidth) continue;
+        const cs = getComputedStyle(e);
+        if (cs.visibility === 'hidden' || cs.display === 'none' || Number(cs.opacity) < 0.3) continue;
+        const u = e.__ptSrc || (e.currentSrc && !e.currentSrc.startsWith('data:') ? e.currentSrc : '') || e.getAttribute('data-src') || e.getAttribute('data-image') || '';
+        if (u) out.push({ src: new URL(u, location.href).href, alt: e.alt || '', w: Number(e.getAttribute('width')) || e.naturalWidth || 0, h: Number(e.getAttribute('height')) || e.naturalHeight || 0 });
+      }
+      return out;
     },
     // Fixed headers would repeat in every tile; hide them after the first one.
     hideFixed() {
@@ -673,7 +836,8 @@ function contentContext(browser) {
     await context.route('**/*', (route) => {
       const req = route.request();
       const type = req.resourceType();
-      if (type === 'image') return route.fulfill({ status: 200, contentType: 'image/gif', body: PIXEL });
+      // (Format sets its pictures out by their real size, and leaves out any that come back one pixel: those load.)
+      if (type === 'image' && !/^https:\/\/format\.creatorcdn\.com\//.test(req.url())) return route.fulfill({ status: 200, contentType: 'image/gif', body: PIXEL });
       if (type === 'media' || type === 'font' || NOISE.test(req.url())) return route.abort();
       return route.continue();
     });
@@ -710,7 +874,114 @@ async function captureContent(browser, url, dir) {
       await page.waitForTimeout(60);
       await page.evaluate(() => window.__pt.imagesReady(400));
     }
+    // A page that scrolls inside a box of its own rather than the window (Format's content column) loads its pictures as that box scrolls.
+    if (target === 'window') {
+      const boxes = await page.evaluate(() => {
+        const out = [];
+        for (const e of document.querySelectorAll('*')) {
+          if (e.scrollHeight <= e.clientHeight + 200 || e.clientHeight < innerHeight * 0.5 || e.clientWidth < innerWidth * 0.4) continue;
+          const oy = getComputedStyle(e).overflowY;
+          if (oy !== 'auto' && oy !== 'scroll') continue;
+          e.setAttribute('data-pt-box', String(out.length));
+          out.push({ h: e.scrollHeight, step: e.clientHeight });
+        }
+        return out.slice(0, 2);
+      }).catch(() => []);
+      for (let i = 0; i < boxes.length; i++) {
+        for (let y = 0; y < Math.min(boxes[i].h, 150000); y += Math.max(300, boxes[i].step * 0.9)) {
+          await page.evaluate(([k, yy]) => { const e = document.querySelector(`[data-pt-box="${k}"]`); if (e) e.scrollTop = yy; }, [i, y]);
+          await page.waitForTimeout(80);
+          await page.evaluate(() => window.__pt.imagesReady(400));
+        }
+        await page.evaluate((k) => { const e = document.querySelector(`[data-pt-box="${k}"]`); if (e) e.scrollTop = 0; }, i);
+      }
+      if (boxes.length) mark(`boxes(${boxes.length})`);
+    }
+    // Rows that scroll sideways (a Format or Cargo strip) load their pictures as they come into view: run along each.
+    {
+      const strips = await page.evaluate(() => {
+        const out = [];
+        for (const e of document.querySelectorAll('*')) {
+          if (e.scrollWidth <= e.clientWidth + 200 || e.clientWidth < 300) continue;
+          const ox = getComputedStyle(e).overflowX;
+          if (ox !== 'auto' && ox !== 'scroll') continue;
+          e.setAttribute('data-pt-strip', String(out.length));
+          out.push({ w: e.scrollWidth, step: e.clientWidth });
+        }
+        return out.slice(0, 4);
+      }).catch(() => []);
+      for (let i = 0; i < strips.length; i++) {
+        for (let x = 0; x < Math.min(strips[i].w, 60000); x += Math.max(300, strips[i].step * 0.8)) {
+          await page.evaluate(([k, xx]) => { const e = document.querySelector(`[data-pt-strip="${k}"]`); if (e) e.scrollLeft = xx; }, [i, x]);
+          await page.waitForTimeout(120);
+          await page.evaluate(() => window.__pt.imagesReady(400));
+        }
+        await page.evaluate((k) => { const e = document.querySelector(`[data-pt-strip="${k}"]`); if (e) e.scrollLeft = 0; }, i);
+      }
+      if (strips.length) mark(`strips(${strips.length})`);
+    }
+    // Wix galleries open a page when a picture is clicked, from data in the page rather than a link:
+    // give each such picture the link it stands for, so it reads like any linked picture.
+    const wixLinks = await page.evaluate(() => {
+      const json = (id) => { try { return JSON.parse(document.getElementById(id)?.textContent || 'null'); } catch { return null; } };
+      const model = json('wix-viewer-model'), warm = json('wix-warmup-data');
+      if (!warm) return 0;
+      const find = (o, depth) => { if (!o || typeof o !== 'object' || depth > 6) return null; if (o.pagesMap && typeof o.pagesMap === 'object') return o; for (const k in o) { const r = find(o[k], depth + 1); if (r) return r; } return null; };
+      const router = find(model, 0);
+      const pages = router?.pagesMap || {}, base = (router?.baseUrl || location.origin).replace(/\/$/, ''), main = router?.mainPageId;
+      const urlOf = (link) => {
+        const d = link?.data || {};
+        if (d.type === 'PageLink' || d.pageId) { const id = String(d.pageId || '').replace(/^#/, ''); const p = pages[id]; return p ? (id === main ? base + '/' : `${base}/${p.pageUriSEO}`) : null; }
+        if (d.url || link?.url) return d.url || link.url;
+        return null;
+      };
+      const items = new Map();
+      const walk = (o, depth) => {
+        if (!o || typeof o !== 'object' || depth > 12) return;
+        if (Array.isArray(o)) { for (const x of o) walk(x, depth + 1); return; }
+        if (o.itemId && o.metaData?.link) { const u = urlOf(o.metaData.link); if (u) items.set(o.itemId, u); }
+        for (const k in o) walk(o[k], depth + 1);
+      };
+      walk(warm, 0);
+      let n = 0;
+      for (const [id, url] of items) {
+        for (const box of document.querySelectorAll(`[data-hook="item-container"][data-id="${id}"], .gallery-item-container[data-id="${id}"]`)) {
+          if (box.querySelector('a[href]') || box.closest('a[href]')) continue;
+          const media = box.querySelector('img, video, canvas, picture');
+          if (!media) continue;
+          const a = document.createElement('a');
+          a.href = url; a.style.display = 'contents';
+          media.parentNode.insertBefore(a, media); a.appendChild(media);
+          n++;
+        }
+      }
+      return n;
+    }).catch(() => 0);
+    if (wixLinks) mark(`wix links(${wixLinks})`);
     await page.evaluate((t) => window.__pt.scrollTo(t, 0), target);
+    // A slideshow that loads each picture only when it is shown: press next until it comes round.
+    {
+      const show = await page.evaluate(() => window.__pt.slideshow()).catch(() => null);
+      if (show) {
+        const start = page.url();
+        const seen = new Map();
+        const note = (list) => { for (const p of list) if (!seen.has(p.src)) seen.set(p.src, p); };
+        note(await page.evaluate(() => window.__pt.shownPictures()));
+        const limit = Math.min(show.total ? show.total + 1 : 40, 60);
+        let still = 0;
+        for (let i = 0; i < limit && still < 3; i++) {
+          const before = seen.size;
+          const ok = await page.click('[data-pt-next]', { timeout: 1500, force: true }).then(() => true, () => false);
+          if (!ok || page.url().split('#')[0] !== start.split('#')[0]) break;
+          await page.waitForTimeout(450);
+          await page.evaluate(() => window.__pt.imagesReady(800));
+          note(await page.evaluate(() => window.__pt.shownPictures()));
+          still = seen.size === before ? still + 1 : 0;
+        }
+        if (page.url().split('#')[0] !== start.split('#')[0]) await page.goto(start, { waitUntil: 'domcontentloaded', timeout: 45000 }).then(() => page.waitForTimeout(1500)).catch(() => {});
+        else await page.evaluate((list) => { window.__ptSlides = list; }, [...seen.values()]);
+      }
+    }
     // Headers that hide while scrolling need a moment to come back.
     mark(`scroll(h=${height})`);
     if (height > step) await page.waitForTimeout(600);
@@ -746,75 +1017,115 @@ async function capturePage(browser, url, mode = 'full') {
   return { result, links: [...d.links, ...m.links] };
 }
 
+// Pages in bulk (blog posts, shop items, events): a few are read, to know what
+// they are, but they must not use up the pages the portfolio needs.
+const BULK = /^(blog|journal|news|posts?|diary|updates|product-page|products?|shop|store|stores|events?|category|categories|tags?|collections?|courses?|workshops?|classes|tours|podcast|episodes?)$/i;
+const BULK_CAP = 6;
+function familyOf(u) {
+  const segs = decodeURI(new URL(u).pathname).split('/').filter(Boolean);
+  if (segs.length < 2) return null;
+  // "/shop/p/item", "/blog/2020/5/1/post", "/product-page/item"
+  const i = segs.slice(0, 2).findIndex((x) => BULK.test(x));
+  return i >= 0 ? segs.slice(0, i + 1).join('/') : null;
+}
+
 async function main() {
   await mkdir(outRoot, { recursive: true });
   const t0 = Date.now();
   const start = normalize(origin + new URL(startUrl).pathname);
-  const queue = only ? [...only] : [start];
-  const seen = new Set(queue);
+  // Pages in the order a visitor finds them: the first page, what it links to (its
+  // menu, folders included), what those link to, and only then the sitemap's other
+  // addresses. Blog posts and shop items are capped.
+  const pending = [];
+  const seen = new Set();
+  const families = new Map();
+  const capped = [];
+  const taken = [];
+  let seq = 0;
+  const add = (u, depth) => {
+    if (!u || seen.has(u)) return;
+    seen.add(u);
+    const fam = familyOf(u);
+    if (fam) {
+      const n = (families.get(fam) || 0) + 1;
+      families.set(fam, n);
+      if (n > BULK_CAP) { capped.push(u); return; }
+    }
+    pending.push({ url: u, depth, bulk: !!fam, seq: seq++ });
+  };
+  const take = () => {
+    if (!pending.length) return null;
+    let bi = 0;
+    const key = (x) => [x.bulk ? 1 : 0, x.depth, x.seq];
+    for (let i = 1; i < pending.length; i++) {
+      const [a, b] = [key(pending[i]), key(pending[bi])];
+      if (a[0] < b[0] || (a[0] === b[0] && (a[1] < b[1] || (a[1] === b[1] && a[2] < b[2])))) bi = i;
+    }
+    const x = pending.splice(bi, 1)[0];
+    taken.push(x.url);
+    return x;
+  };
+  if (only) for (const u of only) add(u, 0);
+  else add(start, 0);
   const sitemap = only ? [] : await readSitemap();
-  for (const u of sitemap) if (!seen.has(u)) { seen.add(u); queue.push(u); }
   console.log(`crawl ${origin}: ${sitemap.length} urls from sitemap${fast ? ', fast mode' : ''}`);
 
-  // Fast mode: the first page and a few pages spread through the site are
-  // captured in full as design samples; the rest are read for content only.
-  const samples = new Set([queue[0]]);
+  const samples = new Set([start]);
   const pickSamples = () => {
-    const rest = queue.slice(1, maxPages);
+    const rest = [...taken.slice(1), ...pending.map((x) => x.url)].slice(0, maxPages - 1);
     for (let i = 0; i < designSamples && rest.length; i++) samples.add(rest[Math.floor(((i + 0.5) * rest.length) / designSamples)]);
   };
-  if (fast && queue.length > 1) pickSamples();
   const modeFor = (url) => (contentOnly ? 'content' : !fast || samples.has(url) ? 'full' : 'content');
 
   const browser = await chromium.launch();
   const pages = [];
-  let cursor = 0;
   let active = 0;
-  const enqueue = (links) => {
-    for (const l of only ? [] : links) {
-      const n = normalize(l);
-      if (n && !seen.has(n)) { seen.add(n); queue.push(n); }
-    }
+  const enqueue = (links, depth) => {
+    if (only) return;
+    for (const l of links) add(normalize(l), depth);
   };
   async function worker() {
     for (;;) {
-      if (cursor >= queue.length || cursor >= maxPages) {
-        if (!active) return; // nothing running that could add more links
+      if (taken.length >= maxPages || !pending.length) {
+        if (!active || taken.length >= maxPages) return; // nothing running that could add more links
         await new Promise((r) => setTimeout(r, 100));
         continue;
       }
-      const url = queue[cursor++];
+      const x = take();
       active++;
       try {
-        const { result, links } = await capturePage(browser, url, modeFor(url));
+        const { result, links } = await capturePage(browser, x.url, modeFor(x.url));
         pages.push(result);
-        enqueue(links);
-        console.log(`  [${pages.length}/${Math.min(queue.length, maxPages)}] ${result.status ?? 'ERR'} ${result.mode} ${(result.ms / 1000).toFixed(1)}s ${result.slug}`);
+        enqueue(links, x.depth + 1);
+        console.log(`  [${pages.length}/${Math.min(taken.length + pending.length, maxPages)}] ${result.status ?? 'ERR'} ${result.mode} ${(result.ms / 1000).toFixed(1)}s ${result.slug}`);
       } finally {
         active--;
       }
     }
   }
-  if (queue.length === 1 && !only) {
-    // No sitemap: the first page has to finish before there is anything else to fetch.
-    let first = await capturePage(browser, queue[cursor++], modeFor(queue[0]));
+  if (!only) {
+    // The first page on its own: nothing can be imported without it, and its links come first.
+    const x = take();
+    let first = await capturePage(browser, x.url, modeFor(x.url));
     // Nothing can be imported without the first page: try once more, then say so.
-    if (first.result.desktop?.error) { console.log(`  first page failed (${first.result.desktop.error}), trying again`); first = await capturePage(browser, queue[0], modeFor(queue[0])); }
+    if (first.result.desktop?.error) { console.log(`  first page failed (${first.result.desktop.error}), trying again`); first = await capturePage(browser, x.url, modeFor(x.url)); }
     {
       // A first page that came back with no words at all was read before it had drawn: read it again.
       const words = () => readFile(path.join(outRoot, first.result.dir, 'dom-desktop.json'), 'utf8').then((t) => JSON.parse(t).nodes.filter((n) => n.text).length).catch(() => 1);
-      if (contentOnly && (await words()) === 0) { await new Promise((r) => setTimeout(r, 1500)); first = await capturePage(browser, queue[0], modeFor(queue[0])); }
+      if (contentOnly && (await words()) === 0) { await new Promise((r) => setTimeout(r, 1500)); first = await capturePage(browser, x.url, modeFor(x.url)); }
     }
     {
       const said = await readFile(path.join(outRoot, first.result.dir, 'dom-desktop.json'), 'utf8').then((t) => JSON.parse(t).nodes.filter((n) => n.text).map((n) => n.text).join(' ')).catch(() => '');
       if (said.length < 200 && /this site is private|password protected|enter (the |your )?password|coming soon|under construction|domain (is )?for sale|account (has been )?suspended/i.test(said)) {
-        console.error(`${new URL(queue[0]).host} is not open to visitors (it says: "${said.trim().slice(0, 80)}"). Make the site public, then try again.`);
+        console.error(`${new URL(x.url).host} is not open to visitors (it says: "${said.trim().slice(0, 80)}"). Make the site public, then try again.`);
         process.exit(2);
       }
     }
-    if (first.result.desktop?.error) { console.error(`Could not load ${queue[0]}: ${first.result.desktop.error}. The site may be down or limiting visits; try again in a few minutes.`); process.exit(2); }
+    if (first.result.desktop?.error) { console.error(`Could not load ${x.url}: ${first.result.desktop.error}. The site may be down or limiting visits; try again in a few minutes.`); process.exit(2); }
     pages.push(first.result);
-    enqueue(first.links);
+    enqueue(first.links, 1);
+    // Sitemap addresses nothing links to come after everything that is linked.
+    for (const u of sitemap) add(u, 50);
     if (fast) pickSamples();
   }
   await Promise.all(Array.from({ length: concurrency }, worker));
@@ -829,14 +1140,14 @@ async function main() {
     if (o !== u) originals[u] = o;
   }
 
-  pages.sort((a, b) => queue.indexOf(a.url) - queue.indexOf(b.url));
+  pages.sort((a, b) => taken.indexOf(a.url) - taken.indexOf(b.url));
   const site = {
     origin,
     host,
     crawledAt: new Date().toISOString(),
     seconds: Math.round((Date.now() - t0) / 1000),
     pageCount: pages.length,
-    skippedUrls: queue.slice(maxPages),
+    skippedUrls: [...pending.map((x) => x.url), ...capped],
     pages,
     fontFaces: [...fontFaces.values()],
     assets: Object.fromEntries(assets),

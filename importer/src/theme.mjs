@@ -44,20 +44,39 @@ const alpha = (c) => { const m = (c || '').match(/[\d.]+/g)?.map(Number) || []; 
 // Commercial families mapped to the closest openly licensed one. Checked only
 // when the original's family is not itself on Google Fonts.
 const SUBSTITUTES = [
-  [/mono|courier|menlo|consolas|typewriter/i, 'IBM Plex Mono'],
+  // Builder fonts that are themselves open, under another name.
+  [/madefor.?display/i, 'Wix Madefor Display'],
+  [/madefor/i, 'Wix Madefor Text'],
+  // Metric twins of the system fonts: the same widths, so lines break where they did.
+  [/courier/i, 'Cousine'],
+  [/^(helvetica|helveticaneue|helvetica.?neue|arial)([\s-]|$)/i, 'Arimo'],
+  [/^times( new roman)?([\s-]|$)/i, 'Tinos'],
+  [/^georgia([\s-]|$)/i, 'Gelasio'],
+  [/freight.?sans|source.?sans/i, 'Source Sans 3'],
+  [/mono|menlo|consolas|typewriter/i, 'IBM Plex Mono'],
   [/futura|avenir|circular|gotham|proxima|brandon|century gothic|poppins|good.?sans|sofia|gilroy|cera|euclid/i, 'Jost'],
   [/morion|recoleta|cooper|windsor|souvenir/i, 'Fraunces'],
   [/times|garamond|caslon|georgia|baskerville|tiempos|lyon|canela|freight|minion|sabon|bodoni|didot|palatino|editorial|ogg|romana|serif$/i, 'EB Garamond'],
   [/riforma|suisse|helvetica|haas|akzidenz|arial|s[öo]hne|untitled sans|founders|univers|aktiv|graphik|sf pro|system-ui|grotesk|neue|diatype|inter/i, 'Inter'],
 ];
 const GENERIC_FAMILY = /^(sans-serif|serif|monospace|system-ui|ui-sans-serif|ui-serif|inherit|-apple-system|blinkmacsystemfont|cursive|fantasy)$/i;
+// What a family's name says about its letters, when it says anything.
+const kindByName = (f) => (/mono|courier|typewriter|code/i.test(f) ? 'mono' : /sans|gothic|grotesk|grotesque|helvetica|arial|futura|avenir|gotham|akzidenz|univers|frutiger|din\b|aktiv|diatype|haas|inter\b|roboto|lato|montserrat|poppins|nunito|raleway|work.?sans|karla/i.test(f) ? 'sans' : /serif|garamond|times|caslon|baskerville|bodoni|didot|georgia|palatino|jenson|minion|tiempos|lyon|canela|freight|sabon|bembo|plantin|cormorant|playfair|libre.?baskerville|lora|merriweather/i.test(f) ? 'serif' : null);
 function substituteFor(family, stack) {
   for (const [re, name] of SUBSTITUTES) if (re.test(family)) return name;
+  const k = kindByName(family);
+  if (k) return k === 'mono' ? 'IBM Plex Mono' : k === 'serif' ? 'EB Garamond' : 'Inter';
   if (/monospace/i.test(stack)) return 'IBM Plex Mono';
   if (/(^|[^-])serif/i.test(stack)) return 'EB Garamond';
   return 'Inter';
 }
-const fallbackStack = (name) => (/mono/i.test(name) ? 'ui-monospace, Menlo, monospace' : /garamond|fraunces|serif/i.test(name) ? "Georgia, 'Times New Roman', serif" : "system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif");
+const fallbackStack = (name) => (/mono|cousine/i.test(name) ? 'ui-monospace, Menlo, monospace' : /garamond|fraunces|serif|tinos|gelasio/i.test(name) ? "Georgia, 'Times New Roman', serif" : "system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif");
+// A family as Google Fonts names it: "open sans" -> "Open Sans", "Work Sans Regular" -> "Work Sans", "work-sans" -> "Work Sans".
+function googleName(family) {
+  const words = family.replace(/[-_]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').split(/\s+/).filter(Boolean);
+  while (words.length > 1 && /^(regular|roman|book|light|extralight|ultralight|thin|medium|semibold|demibold|bold|extrabold|black|heavy|italic|variable|vf|pro|std|w0\d|lt|web|webfont)$/i.test(words.at(-1))) words.pop();
+  return words.map((w) => (/^[A-Z0-9]+$/.test(w) && w.length <= 3 ? w : w[0].toUpperCase() + w.slice(1).toLowerCase())).join(' ');
+}
 
 const fontCache = new Map();
 // Fetch one family/weight from Google Fonts for self-hosting. Returns @font-face CSS or null.
@@ -100,12 +119,15 @@ async function resolveFont(stack, weight, fontsDir, traits = {}) {
   const w = clamp(Math.round((Number(weight) || 400) / 100) * 100, 100, 900);
   let used = family, faces = GENERIC_FAMILY.test(family) ? null : await fetchFont(family, w, fontsDir);
   if (!faces && !GENERIC_FAMILY.test(family)) faces = await fetchFont(family, 400, fontsDir);
+  // The same family written another way ("open sans", "Work Sans Regular").
+  const g = GENERIC_FAMILY.test(family) ? family : googleName(family);
+  if (!faces && g !== family) { faces = (await fetchFont(g, w, fontsDir)) || (await fetchFont(g, 400, fontsDir)); if (faces) used = g; }
   let substituted = false;
   if (!faces) {
     used = substituteFor(family, stack || '');
     // An unfamiliar family: go by what its letters look like.
     const t = traits[stack];
-    if (t && !SUBSTITUTES.some(([re]) => re.test(family))) used = t.mono ? 'IBM Plex Mono' : t.serif ? 'EB Garamond' : 'Inter';
+    if (t && !SUBSTITUTES.some(([re]) => re.test(family)) && !kindByName(family)) used = t.mono ? 'IBM Plex Mono' : t.serif ? 'EB Garamond' : 'Inter';
     substituted = true;
     faces = (await fetchFont(used, w, fontsDir)) || (await fetchFont(used, 400, fontsDir));
   }
@@ -190,7 +212,35 @@ export async function buildTheme(run) {
   const bodyStack = top(atSize, (n) => n.style.fontFamily, chars) || 'sans-serif';
 
   // Background: the pages visitors read (work pages) outvote a splash home page.
-  const bgVotes = mode([...samples.map((s) => s.dom.background), homeDom.background].filter(Boolean), (c) => c);
+  // The colour a visitor sees behind the content: the innermost painted box that fills
+  // the screen (a page wrapper, a fixed backdrop), else the body's own.
+  const paintedBg = (dom) => {
+    const W = dom.viewport?.w || vw, H = dom.viewport?.h || vh;
+    const full = (dom.boxes || []).filter((b) => b.bg && alpha(b.bg) >= 0.85 && !b.hidden && !b.inOverlay && b.rect.x <= W * 0.05 && b.rect.x + b.rect.w >= W * 0.95 && b.rect.y <= H * 0.2 && b.rect.h >= Math.min(H, (dom.scrollHeight || H) * 0.8) - 2);
+    const one = full.length ? full[full.length - 1].bg : dom.background;
+    // (Builders that paint each section on its own, Squarespace among them: sections of one colour,
+    // stacked across the whole width, that together cover the page are its background.)
+    const page = dom.scrollHeight || H;
+    const bands = (dom.boxes || []).filter((b) => b.bg && alpha(b.bg) >= 0.85 && !b.hidden && !b.inOverlay && b.rect.x <= W * 0.05 && b.rect.x + b.rect.w >= W * 0.95);
+    // What shows at each height down the page is the last box painted there; the colour showing most is the background.
+    const shows = new Map();
+    for (let y = 0; y < page; y += 20) {
+      let c = null;
+      for (const b of bands) if (b.rect.y <= y && b.rect.y + b.rect.h > y) c = b.bg;
+      if (c) shows.set(c, (shows.get(c) || 0) + 1);
+    }
+    const steps = Math.ceil(page / 20);
+    const best = [...shows].sort((x, z) => z[1] - x[1])[0];
+    // (Only where no wrapper inside the body fills the screen: then the body's own colour is what the sections hide.)
+    // A screen-sized box painted after everything else is a fixed backdrop (Cargo): that is the colour.
+    const back = bands.length && bands[bands.length - 1];
+    if (back && back.rect.y <= 2 && Math.abs(back.rect.h - H) <= H * 0.03 && page > H * 1.2) return back.bg;
+    // A wrapper inside the body that runs the length of the page is the page; a screen-tall hero is not.
+    const wrapper = full.some((b) => !/^(body|html)$/i.test(b.tag || '') && b.rect.h >= page * 0.8);
+    return !wrapper && best && best[1] >= steps * 0.6 ? best[0] : one;
+  };
+  // (The home page counts a little more than any one work page.)
+  const bgVotes = mode([...samples.map((s) => paintedBg(s.dom)), paintedBg(homeDom), paintedBg(homeDom)].filter(Boolean), (c) => c);
   let bg = bgVotes[0]?.[0] || 'rgb(255, 255, 255)';
   if (alpha(bg) < 0.5) bg = 'rgb(255, 255, 255)';
   const bgLum = lum(bg);
@@ -207,6 +257,7 @@ export async function buildTheme(run) {
   for (const p of pages) for (const id of new Set((p.links || []).map((l) => idOf(l.href)).filter(Boolean))) inbound.set(id, (inbound.get(id) || 0) + 1);
   const navIds = new Set([...inbound].filter(([id, n]) => pages.length >= 4 && n >= pages.length * 0.7 && id !== 'home').map(([id]) => id));
   const pageIds = new Set(content.pages.map((p) => p.id));
+  const dropped = new Set(content.dropped || []);
   const menuDom = samples.find((s) => !s.dom.overlay)?.dom || homeDom;
   const navNodesIn = (dom) => dom.nodes.filter((n) => n.text && n.href && !n.hidden && n.text.trim().length <= 30 && (navIds.has(idOf(n.href)) || pageIds.has(idOf(n.href))));
   let navNodes = navNodesIn(menuDom);
@@ -219,6 +270,15 @@ export async function buildTheme(run) {
   }
   if (navNodes.length < 2) navNodes = navNodesIn(homeDom);
   if (navNodes.length < 2) navNodes = homeDom.nodes.filter((n) => n.text && n.href && !n.hidden && n.text.trim().length <= 24 && (n.rect.y < 140 || n.rect.x < vw * 0.2) && n.rect.y < vh);
+  // The same links again in the footer are not the menu: the menu is the ones on the first screen.
+  if (navNodes.filter((n) => n.rect.y < vh).length >= 2) navNodes = navNodes.filter((n) => n.rect.y < vh);
+  // (Folder labels in a side column, "Portfolios", "Information", whose entries open on a click, are part of
+  // the menu: with them a column of two links and three labels reads as the side menu it is.)
+  if (navNodes.length >= 1 && navNodes.length < 3) {
+    const labels = menuDom.nodes.filter((n) => n.text && !n.href && !n.hidden && !n.text.includes('\n') && n.text.trim().length <= 24 && !/^[@©]/.test(n.text.trim()) && n.rect.y < vh && n.rect.x < vw * 0.3
+      && navNodes.some((m) => Math.abs(m.rect.x - n.rect.x) <= 24 && Math.abs(m.rect.y - n.rect.y) <= 300));
+    if (labels.length >= 2 && navNodes.length + labels.length >= 4) navNodes = [...navNodes, ...labels].sort((a, b) => a.rect.y - b.rect.y);
+  }
   const nav = { placement: 'top', align: 'split', style: 'plain' };
   let sideWidth = 0;
   if (navNodes.length >= 3) {
@@ -475,7 +535,8 @@ export async function buildTheme(run) {
       if ((sideLeft && tr <= sideLeft + 40) || (sideRight && tl >= vw - sideRight - 40)) text = 'side';
       else if (kind !== 'strip' && tr <= left + 8 && ty < bottomY) text = 'left';
       else if (kind !== 'strip' && tl >= right - 8 && ty < bottomY) text = 'right';
-      else text = ty <= topY + 20 ? 'above' : 'below';
+      // (A statement set over the pictures says above, even with a call to action under them.)
+      else text = ty <= topY + 20 || tb.some((n) => !n.href && n.text.length >= 40 && n.rect.y + n.rect.h <= topY + 20) ? 'above' : 'below';
     }
     // (Pictures across the whole width are centred by any measure; then the words, lined up with their left edge, say left.)
     const centred = Math.abs((left + right) / 2 - (frame.x + frame.w / 2)) < frame.w * 0.06
@@ -612,7 +673,15 @@ export async function buildTheme(run) {
     const lineGap = median(seen.slice(1).map((n, i) => n.rect.y - (seen[i].rect.y + seen[i].rect.h)).filter((g) => g >= 0)) || 0;
     for (const n of cand) {
       // (A long entry wrapped onto two lines is one entry.)
-      const label = (n.text || '').trim().replace(/\s*\n\s*/g, ' ') || '︎';
+      // (An icon with no words, a social link drawn in an icon font, is named for where it goes, or left out.)
+      let label = (n.text || '').trim().replace(/\s*\n\s*/g, ' ');
+      if (!label.replace(/[\s\uFE00-\uFE0F\u200B-\u200D\uE000-\uF8FF]/g, '')) {
+        const host = (() => { try { return new URL(n.href, origin + '/').hostname.replace(/^www\./, ''); } catch { return ''; } })();
+        const social = { 'instagram.com': 'Instagram', 'facebook.com': 'Facebook', 'twitter.com': 'Twitter', 'x.com': 'X', 'linkedin.com': 'LinkedIn', 'vimeo.com': 'Vimeo', 'youtube.com': 'YouTube', 'tiktok.com': 'TikTok', 'behance.net': 'Behance', 'pinterest.com': 'Pinterest', 'threads.net': 'Threads', 'bsky.app': 'Bluesky', 'tumblr.com': 'Tumblr', 'dribbble.com': 'Dribbble' }[host];
+        if (/^mailto:/i.test(n.href || '')) label = 'Email';
+        else if (social) label = social;
+        else continue;
+      }
       let href = null, section;
       if (/^(log ?in|sign ?in|cart|search|menu|close)$/i.test(label)) continue;
       if (n.href && !/^#|^javascript:/.test(n.href)) {
@@ -624,7 +693,9 @@ export async function buildTheme(run) {
           else if (id && aliasIds.has(id)) { href = '/'; internal++; }
           else if (/^https?:/.test(n.href) && !n.href.startsWith(origin)) href = n.href;
           else if (/^#|^javascript:/.test(n.href) || !id) href = null;
-          else { unresolved++; continue; }
+          // (A page left out of the import on purpose, a shop or a blog, leaves the menu quietly.)
+          else if (dropped.has(id) || /^(cart|cart-page|checkout|basket|bag|account|my-account|login|log-in|sign-in|search|wishlist)$/.test(id)) continue;
+          else { unresolved++; if (process.env.PT_DEBUG) console.log('menu: unresolved', id, label); continue; }
         }
       }
       if (items.some((it) => it.label === label && it.href === href)) continue;
@@ -637,8 +708,85 @@ export async function buildTheme(run) {
       items.push(it);
     }
     // (A band of links taller than a menu bar, or a very long one, is an index of the works, not a menu.)
-    const menuLike = side ? items.length <= 45 : maxY - minY <= 90 && items.length <= 14;
-    if (menuLike && internal >= 2 && unresolved <= items.length * 0.34) {
+    const menuLike = side ? items.length <= 45 : maxY - minY <= 90 && items.filter((x) => !x.tucked).length <= 14;
+    // Folders and dropdowns: a label in the menu ("Work") with entries that only show on
+    // hover or click. The crawl wrote the menu out as the page has it, switched-off
+    // entries included; those under a label become that folder's entries.
+    if (!side && !items.some((it) => it.tucked)) {
+      const outline = (dom.menu?.length ? dom.menu : homeDom.menu) || [];
+      const resolve = (href) => {
+        if (!href || /^#|^javascript:/.test(href)) return undefined;
+        const id = idOf(href);
+        if (!id || dropped.has(id)) return undefined;
+        if (workIds.has(id) || pageIds.has(id)) return `/${id}/`;
+        if (aliasIds.has(id)) return '/';
+        return undefined;
+      };
+      const norm = (t) => (t || '').toLowerCase().replace(/^folder:\s*/, '').replace(/\s+/g, ' ').trim();
+      const folders = [];
+      for (let i = 0; i < outline.length; i++) {
+        const e = outline[i];
+        if (e.hidden || !e.text) continue;
+        const kids = [];
+        for (let j = i + 1; j < outline.length && outline[j].depth > e.depth && outline[j].hidden; j++) {
+          const to = resolve(outline[j].href);
+          if (to && outline[j].text && !kids.some((k) => k.href === to)) kids.push({ label: outline[j].text, href: to });
+        }
+        if (kids.length && !folders.some((f) => norm(f.label) === norm(e.text))) folders.push({ label: e.text, href: resolve(e.href) ?? null, kids, at: i });
+      }
+      if (folders.length) {
+        // The menu in the outline's order: its visible top entries, each folder opened out.
+        const out = [], used = new Set();
+        for (let i = 0; i < outline.length; i++) {
+          const e = outline[i];
+          if (e.hidden || !e.text) continue;
+          const f = folders.find((x) => x.at === i);
+          const it = items.find((x) => !used.has(x) && norm(x.label) === norm(e.text));
+          if (f) {
+            if (it) used.add(it);
+            out.push({ label: f.label, href: null });
+            if (f.href && !f.kids.some((k) => k.href === f.href)) out.push({ label: f.label, href: f.href, level: 1, tucked: true });
+            for (const k of f.kids) out.push({ ...k, level: 1, tucked: true });
+            for (const k of f.kids) for (const x of items) if (x.href === k.href && !x.level) used.add(x);
+          } else if (it) { used.add(it); out.push(it); }
+        }
+        if (out.filter((x) => !x.level).length >= 2) {
+          for (const x of items) if (!used.has(x)) out.push(x);
+          items.splice(0, items.length, ...out);
+          internal = Math.max(internal, items.filter((x) => x.href && x.href.startsWith('/')).length);
+        }
+      }
+    }
+    // A side menu's folders whose entries the page leaves out until clicked: the menu's outline still lists them,
+    // in order. Labels left with nothing under them take those entries, a run each (works, then pages), when the
+    // runs and the labels match up; else the entries follow as they are.
+    if (side && !items.some((it) => it.tucked)) {
+      const outline = (dom.menu?.length ? dom.menu : homeDom.menu) || [];
+      const extra = [];
+      for (const o of outline) {
+        const label = (o.text || '').trim();
+        if (!o.hidden || !o.href || !label || label.length > 40) continue;
+        const id = idOf(o.href);
+        if (!id || !(workIds.has(id) || pageIds.has(id)) || items.some((it) => it.href === `/${id}/`) || extra.some((x) => x.href === `/${id}/`)) continue;
+        extra.push({ label, href: `/${id}/`, kind: workIds.has(id) ? 'work' : 'page' });
+      }
+      if (extra.length) {
+        const empty = items.filter((it, i) => !it.href && !(items[i + 1]?.level));
+        const runs = [];
+        for (const x of extra) { if (runs.at(-1)?.kind === x.kind) runs.at(-1).list.push(x); else runs.push({ kind: x.kind, list: [x] }); }
+        if (empty.length && runs.length === empty.length) {
+          runs.forEach((r, i) => items.splice(items.indexOf(empty[i]) + 1, 0, ...r.list.map((x) => ({ label: x.label, href: x.href, level: 1, tucked: true }))));
+        } else {
+          for (const e of empty) items.splice(items.indexOf(e), 1);
+          extra.forEach((x, i) => items.push({ label: x.label, href: x.href, ...(i === 0 ? { gap: true } : {}) }));
+        }
+        internal += extra.length;
+      }
+    }
+    if (process.env.PT_DEBUG) console.log('menu read:', JSON.stringify({ items, internal, unresolved, band: maxY - minY, side }));
+    // (A menu of one or two entries, "About" beside the name, is still the site's menu when every entry was found.)
+    const small = !side && internal >= 1 && unresolved === 0 && items.length <= 3 && items.filter((it) => it.href).length === internal;
+    if (menuLike && (internal >= 2 || small) && unresolved <= items.length * 0.34) {
       content.site.menu = items;
       // What the menu links to is part of the site, whatever the index shows.
       for (const it of items) { const w = it.href && workIds.get(it.href.replace(/\//g, '')); if (w && w.visible === false && w.media?.length) w.visible = true; }
@@ -668,16 +816,28 @@ export async function buildTheme(run) {
   // A menu of pictures: three or more linked pictures in a row at the top (or in the side column).
   if (!content.site.menu) {
     const logoKey = logo ? imageKey(logo.src) : null;
-    const picsIn = (dom) => dom.nodes.filter((n) => n.tag === 'img' && n.src && !n.src.startsWith('data:') && !n.hidden && n.href && imageKey(n.src) !== logoKey && n.rect.w >= 36 && n.rect.w <= 320 && n.rect.h >= 36 && n.rect.h <= 320
-      && (nav.placement === 'side' ? n.rect.x < vw * 0.3 : n.rect.y < 320));
+    const picsIn = (dom, low = false) => dom.nodes.filter((n) => n.tag === 'img' && n.src && !n.src.startsWith('data:') && !n.hidden && n.href && imageKey(n.src) !== logoKey && n.rect.w >= 36 && n.rect.w <= 320 && n.rect.h >= 36 && n.rect.h <= 320
+      && (nav.placement === 'side' ? n.rect.x < vw * 0.3 : n.rect.y < (low ? vh * 0.6 : 320)));
+    // (A label is words: no bullets around it, and a file's address reads as the file's name, "Resume".)
+    const picLabel = (t, href) => {
+      let x = String(t).replace(/^[\s\u2022\u25CF\u00B7*·•●○◦\-–—|]+|[\s\u2022\u25CF\u00B7*·•●○◦\-–—|]+$/g, '').trim();
+      if (/^https?:|^\//.test(x)) {
+        const file = decodeURIComponent((x.split('?')[0].split('/').filter(Boolean).pop() || '')).replace(/\.[a-z0-9]+$/i, '');
+        const word = file.split(/[_\-\s]+/).find((w) => /^(cv|resume|résumé|portfolio|bio|statement)$/i.test(w));
+        x = word ? (word.length <= 2 ? word.toUpperCase() : word.charAt(0).toUpperCase() + word.slice(1).toLowerCase()) : file.replace(/[_-]+/g, ' ') || x;
+      }
+      return x;
+    };
     const doms = [menuDom, ...samples.map((s) => s.dom)];
-    for (const dom of doms) {
-      const pics = picsIn(dom);
+    // (Lower on the first screen too, when the row leads to the site's own pages, an About or a CV, not only to works.)
+    const pagey = (n) => { const r = route(n.href); return !!r && (/\.pdf(\?|$)/i.test(n.href) || (r.startsWith('/') && pageIds.has(r.replace(/\//g, '')))); };
+    for (const [dom, low] of [...doms.map((d) => [d, false]), [menuDom, true]]) {
+      const pics = low ? picsIn(dom, true).filter((n, _, all) => all.some(pagey)) : picsIn(dom);
       if (pics.length < 3) continue;
       const row = rowsOf(pics.map((n) => n.rect)).sort((a, b) => b.items.length - a.items.length)[0];
       const inRow = pics.filter((n) => row.items.includes(n.rect)).sort((a, b) => (nav.placement === 'side' ? a.rect.y - b.rect.y : a.rect.x - b.rect.x));
       const items = inRow.map((n) => ({ n, href: route(n.href) })).filter((x) => x.href).map(({ n, href }) => ({
-        label: (n.alt && !/\.(png|jpe?g|gif|webp|svg)$/i.test(n.alt) ? n.alt : titleOf(href)) || href.replace(/^\/|\/$/g, ''),
+        label: picLabel((n.alt && !/\.(png|jpe?g|gif|webp|svg)$/i.test(n.alt) ? n.alt : titleOf(href)) || href, href),
         href, image: { src: abs(n.src), width: Math.round(n.rect.w), height: Math.round(n.rect.h) } }));
       if (items.length >= 3) {
         content.site.menu = items; nav.pictures = true;
@@ -689,15 +849,57 @@ export async function buildTheme(run) {
     }
   }
 
+  // A menu kept on a page of its own (Wix "Menu" pages): the home page links to it, and it is
+  // little more than a list of links to the site's pages. Its links are the menu.
+  if (!content.site.menu) {
+    const homeFull = await readDom(path.join(run, 'crawl', home, 'dom-desktop.json')).catch(() => null);
+    const linked = [...new Set([...homeDom.nodes, ...(homeFull?.nodes || []), ...(homeDom.menu || []), ...(homeFull?.menu || [])].filter((n) => n.href).map((n) => idOf(n.href)).filter((id) => id && pageById.has(id) && !workIdSet.has(id) && !pageIds.has(id)))];
+    for (const id of linked) {
+      const p = pageById.get(id);
+      if (p.media.length > 2) continue;
+      const dom = await readDom(path.join(run, 'crawl', p.dir, 'dom-desktop.json')).catch(() => null);
+      if (!dom) continue;
+      const raw = [];
+      for (const n of dom.nodes) {
+        if (n.href && n.text) raw.push({ text: n.text, href: n.href });
+        for (const r of n.runs || []) if (r.href && r.text) raw.push({ text: r.text, href: r.href });
+      }
+      const items = [];
+      for (const l of raw) {
+        const label = l.text.trim();
+        if (!label || label.length > 40 || label.includes('\n')) continue;
+        const href = route(l.href, label);
+        if (!href || items.some((x) => x.href === href)) continue;
+        if (/^(menu|close)$/i.test(label) || (href === '/' && /^home$/i.test(label))) continue;
+        items.push({ label: label === 'IG' ? 'Instagram' : label, href });
+      }
+      if (items.filter((x) => x.href.startsWith('/')).length >= 4) { content.site.menu = items; break; }
+    }
+  }
+
   // A row of controls (Cargo): view switches, a column count, filters by section, Info, Email.
   if (!content.site.menu) {
-    const short = homeDom.nodes.filter((n) => n.text && !n.hidden && !n.text.includes('\n') && n.text.trim().length <= 20 && n.rect.y < 320 && n.rect.h < 44);
+    // (A line of words with links in it, "EMAIL / INSTAGRAM / VIMEO", is a row of entries too.)
+    const linkRuns = (n) => (n.runs || []).filter((r) => r.href && (r.text || '').trim() && (r.text || '').trim().length <= 30);
+    const short = homeDom.nodes.filter((n) => n.text && !n.hidden && n.rect.y < 320 && n.rect.h < 44 && ((!n.text.includes('\n') && n.text.trim().length <= 20) || (!n.href && linkRuns(n).length && n.text.trim().length <= 80)));
     const row = rowsOf(short.map((n) => n.rect)).sort((a, b) => b.items.length - a.items.length)[0];
     const inRow = row ? short.filter((n) => row.items.includes(n.rect)).sort((a, b) => a.rect.x - b.rect.x) : [];
     const about = content.pages.find((p) => /about|info|bio/i.test(`${p.id} ${p.title}`));
     const items = [];
     let prevRight = null;
     for (const n of inRow) {
+      if (!n.href && linkRuns(n).length && (n.text.trim().length > 20 || n.text.includes('\n'))) {
+        let first = false;
+        for (const r of linkRuns(n)) {
+          const href = route(r.href, r.text.trim());
+          // (A link back to the home page under another name, "Email" to a form, is not that entry.)
+          if (!href || (href === '/' && !/^(home|index|all|work|works)$/i.test(r.text.trim())) || items.some((x) => x.href === href)) continue;
+          items.push({ label: r.text.trim(), href, ...(prevRight != null && n.rect.x - prevRight > 6 && !first ? { gap: true } : {}) });
+          first = true;
+        }
+        prevRight = n.rect.x + n.rect.w;
+        continue;
+      }
       const label = n.text.trim();
       let href = n.href ? route(n.href, label) : null, action = null;
       if (!n.href) {
@@ -716,6 +918,7 @@ export async function buildTheme(run) {
       prevRight = n.rect.x + n.rect.w;
       items.push(it);
     }
+    if (process.env.PT_DEBUG) console.log('control row:', JSON.stringify({ row: inRow.map((n) => n.text.trim().slice(0, 20)), items, sections: [...sectionIdSet] }));
     if (items.length >= 4 && items.filter((it) => it.href).length >= 2) content.site.menu = items;
   }
 
@@ -774,7 +977,7 @@ export async function buildTheme(run) {
     '--pad': `${pad}px`, '--gutter': `${gutter}px`, '--main-top': `${mainTop}px`, ...(headTop != null ? { '--head-top': `${headTop}px` } : {}), ...(headBottom != null ? { '--head-bottom': `${headBottom}px` } : {}), '--gap': `${g.gap}px`, '--cols': g.cols, '--cell-ratio': g.ratio,
     '--side-width': `${sideWidth || 220}px`, '--logo-width': logo ? `${logo.width}px` : 'auto',
     '--work-cols': wk.cols, '--work-width': `${Math.round(wk.width * 100)}%`, '--work-gap': `${wk.gap}px`, '--work-row-gap': `${wk.rowGap ?? wk.gap}px`, '--text-width': `${wk.textWidth}px`, '--stage-height': `${Math.round(wk.stage * 100)}vh`,
-    '--caption-align': draft.home?.captionAlign || 'left', '--hero-width': `${Math.round((draft.home?.heroWidth || 1) * 100)}%`, '--splash-color': coverText?.style.color || 'rgb(255, 255, 255)', '--cover-fit': g.fit || 'cover', '--cover-pad': g.coverPad || (g.fit ? '8%' : '0px'), '--rule': 'transparent',
+    '--caption-align': draft.home?.captionAlign || 'left', '--hero-width': `${Math.round((draft.home?.heroWidth || 1) * 100)}%`, ...(draft.home?.banner ? { '--banner': String(draft.home.banner) } : {}), '--splash-color': coverText?.style.color || 'rgb(255, 255, 255)', '--cover-fit': g.fit || 'cover', '--cover-pad': g.coverPad || (g.fit ? '8%' : '0px'), '--rule': 'transparent',
   };
   // A menu that names the works themselves (common with a sidebar and a small body of work).
   const shownIds = new Set(shown.map((w) => w.id));

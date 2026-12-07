@@ -203,7 +203,11 @@ export function renderSite(site, { mediaBase = 'media/', css = '' } = {}) {
   };
 
   // ---------- pictures ----------
-  const picture = (w, eager) => w.kind === 'video' && w.src && !/^https?:\/\/(www\.)?(youtube|vimeo)/.test(w.src)
+  // (On a project page a YouTube or Vimeo video plays where it sits; in a grid its still stands for it.)
+  const player = (u) => /^https?:\/\/([\w-]+\.)?(youtube(-nocookie)?\.com|youtu\.be|vimeo\.com)\//.test(u || '');
+  const picture = (w, eager, play = false) => (play || w.photo?.uri === w.src) && w.src && w.kind !== 'image' && player(w.src)
+    ? `<div class="embed" style="aspect-ratio:${w.photo.width} / ${w.photo.height}"><iframe src="${esc(w.src)}" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen loading="lazy" title="${esc(w.title || 'Video')}"></iframe></div>`
+    : w.kind === 'video' && w.src && !player(w.src)
     ? `<video src="${esc(w.src)}" poster="${src(w)}" controls playsinline></video>`
     : `<img src="${src(w)}" width="${w.photo.width}" height="${w.photo.height}" alt="${esc(w.title)}"${eager ? '' : ' loading="lazy"'}>`;
   const captionOf = (w) => {
@@ -220,7 +224,7 @@ export function renderSite(site, { mediaBase = 'media/', css = '' } = {}) {
     const figs = list.map((w, i) => {
       const a = arranged ? L.arrange[w.id] : null;
       const c = captionOf(w);
-      return `${a?.row && i > 0 ? '<span class="row-break"></span>' : ''}<figure${a ? ` style="--span:${a.span}"` : ''}>${picture(w, i < 2)}${c ? `<figcaption>${esc(c)}</figcaption>` : ''}</figure>`;
+      return `${a?.row && i > 0 ? '<span class="row-break"></span>' : ''}<figure${a ? ` style="--span:${a.span}"` : ''}>${picture(w, i < 2, true)}${c ? `<figcaption>${esc(c)}</figcaption>` : ''}</figure>`;
     }).join('');
     return `<div class="work-media${arranged ? ' arranged' : ''}">${figs}</div>`;
   }
@@ -244,11 +248,22 @@ export function renderSite(site, { mediaBase = 'media/', css = '' } = {}) {
 
   function index({ asHome }) {
     const parts = [];
-    if (intro && !chips) parts.push(`<p class="intro">${esc(intro)}</p>`);
-    if (asHome) for (const w of shown.map((id) => work.get(id)).filter((w) => w?.featured)) parts.push(`<figure class="hero">${picture(w, true)}</figure>`);
+    // (A banner across the top of the home page carries the introduction over it, as the original did.)
+    const banner = asHome && Number(look.tokens['--banner']) > 0 && shown.map((id) => work.get(id)).find((w) => w?.featured);
+    if (banner) parts.push(`<section class="banner" style="--banner:${Number(look.tokens['--banner'])}">${picture(banner, true)}${intro && !chips ? `<p class="intro">${esc(intro)}</p>` : ''}</section>`);
+    else if (intro && !chips) parts.push(`<p class="intro">${esc(intro)}</p>`);
+    if (asHome && !banner) for (const w of shown.map((id) => work.get(id)).filter((w) => w?.featured)) parts.push(`<figure class="hero">${picture(w, true)}</figure>`);
     // (A home page that is a project's own page shows that page and nothing more.)
     if (asHome && L.home === 'gallery' && L.mirror) return projectArticle(project.get(L.homeProject), { home: true });
-    if (asHome && L.home === 'gallery') parts.push(projectArticle(project.get(L.homeProject), { gallery: true, home: true }));
+    if (asHome && L.home === 'gallery') {
+      // (A home gallery set out as a grid on the original, with no rows measured, takes the grid measured from it.)
+      const hp = project.get(L.homeProject);
+      const pics = hp.works.map((id) => work.get(id)).filter((w) => w && w.onSite !== false);
+      if (L.homeMedia) parts.push(projectArticle(hp, { gallery: true, home: true, media: L.homeMedia }));
+      else if ((Number(look.tokens['--cols']) || 1) >= 2 && pics.length >= 4 && !pics.every((w) => L.arrange?.[w.id]) && L.project.media !== 'slideshow')
+        parts.push(`<div class="grid home-grid">${pics.map((w, i) => `<div class="cell"><div class="cover">${picture(w, i < 6)}</div>${captionOf(w) ? `<div class="cap"><span class="cap-title">${esc(captionOf(w))}</span></div>` : ''}</div>`).join('')}</div>`);
+      else parts.push(projectArticle(hp, { gallery: true, home: true }));
+    }
     // A gallery or cover home with every project in the menu needs no grid under it.
     const ledBy = asHome && (L.home === 'gallery' || L.home === 'cover');
     const ids = shown.filter((id) => !(L.home === 'gallery' && id === L.homeProject) && !(ledBy && L.nav.listWorks) && !work.get(id)?.featured);
@@ -287,9 +302,9 @@ export function renderSite(site, { mediaBase = 'media/', css = '' } = {}) {
   }
 
   // ---------- a project ----------
-  function projectArticle(p, { gallery = false, home = false } = {}) {
+  function projectArticle(p, { gallery = false, home = false, media = null } = {}) {
     // (The home page's own pictures show there even when kept out of the index.)
-    const all = p.works.map((id) => work.get(id)).filter((w) => w && (home || !w.hidden));
+    const all = p.works.map((id) => work.get(id)).filter((w) => w && w.onSite !== false && (home || !w.hidden));
     const meta = [p.year, sectionTitle(p.section)].filter(Boolean).join(' — ');
     // (The original may show a work's pictures with no name over them.)
     const named = !gallery && (L.project.titles?.[p.id] ?? L.project.title) !== false;
@@ -301,24 +316,25 @@ export function renderSite(site, { mediaBase = 'media/', css = '' } = {}) {
       const inGroup = new Set(p.groups.flatMap((g) => g.works));
       const rest = all.filter((w) => !inGroup.has(w.id));
       pictures = `${rest.length ? mediaRun(rest) : ''}${p.groups.map((g) => `<section class="work-group"><h2 class="group-title">${esc(g.title)}</h2>${mediaRun(g.works.map((id) => work.get(id)).filter((w) => w && !w.hidden))}</section>`).join('')}`;
-    } else pictures = mediaRun(all, { stack: gallery });
+    // (A home gallery laid out in rows on the original keeps its rows.)
+    } else pictures = mediaRun(all, { stack: gallery && !(all.length && all.every((w) => L.arrange?.[w.id])) });
     const at = listed.indexOf(p.id);
     const prev = at > 0 ? project.get(listed[at - 1]) : null, next = at >= 0 ? project.get(listed[at + 1]) : null;
     const nav = gallery || home || L.project.open === 'panel' || L.project.pager === false ? '' : `<nav class="work-nav"><span>${prev ? `<a href="${projectFile.get(prev.id)}" rel="prev">← ${esc(prev.title)}</a>` : ''}</span><span>${next ? `<a href="${projectFile.get(next.id)}" rel="next">${esc(next.title)} →</a>` : ''}</span></nav>`;
-    return `<article class="work${gallery ? ' gallery' : ''}${p.groups?.length ? ' grouped' : ''}" data-text="${words ? L.project.text : 'none'}" data-align="${L.project.align}" data-count="${Math.min(all.length, 4)}" data-media="${gallery ? 'stack' : L.project.media}">${words}<div class="work-pictures">${pictures}</div>${nav}</article>`;
+    return `<article class="work${gallery ? ' gallery' : ''}${p.groups?.length ? ' grouped' : ''}" data-text="${words ? L.project.text : 'none'}" data-align="${L.project.align}" data-count="${Math.min(all.length, 4)}" data-media="${media || (gallery ? 'stack' : L.project.media)}">${words}<div class="work-pictures">${pictures}</div>${nav}</article>`;
   }
 
   // A work shown on its own: the picture large, its words with it.
   function workArticle(w) {
     const words = [w.title && (L.project.titles?.[w.id] ?? L.project.title) !== false && `<h1>${esc(w.title)}</h1>`, (w.year || w.material || w.size) && `<p class="muted">${esc([w.year, w.material, w.size].filter(Boolean).join(', '))}</p>`,
       w.caption && w.caption !== w.title && `<div class="work-text">${w.caption.split(/\n{2,}/).map((t) => `<p>${esc(t)}</p>`).join('')}</div>`].filter(Boolean).join('');
-    return `<article class="work single" data-text="${L.project.text}" data-align="${L.project.align}" data-count="1" data-media="stack">${words ? `<div class="work-words">${words}</div>` : ''}<div class="work-media"><figure>${picture(w, true)}</figure></div></article>`;
+    return `<article class="work single" data-text="${L.project.text}" data-align="${L.project.align}" data-count="1" data-media="stack">${words ? `<div class="work-words">${words}</div>` : ''}<div class="work-media"><figure>${picture(w, true, true)}</figure></div></article>`;
   }
 
   // ---------- pages ----------
   const files = {};
   const interactive = L.menu?.some((m) => m.target?.to === 'action' || m.target?.to === 'section') || site.sections.length > 1;
-  const indexPage = (asHome) => shell({ current: asHome ? (L.home === 'gallery' ? `project:${L.homeProject}` : 'home') : 'index', body: index({ asHome }), script: interactive ? SCRIPT : '' });
+  const indexPage = (asHome) => shell({ current: asHome ? (L.home === 'gallery' ? `project:${L.homeProject}` : 'home') : 'index', body: index({ asHome }), script: (interactive ? SCRIPT : '') + (asHome && L.home === 'gallery' && ((L.mirror && L.project.media === 'slideshow') || L.homeMedia === 'slideshow') ? SLIDES : '') });
   if (L.home === 'stage') {
     files['index.html'] = shell({ current: 'home', body: stage(), bare: true });
     files[indexFile] = indexPage(false);
@@ -328,7 +344,7 @@ export function renderSite(site, { mediaBase = 'media/', css = '' } = {}) {
     const body = L.project.open === 'panel'
       ? `${index({ asHome: false })}<div class="shade"></div><aside class="panel"><a class="close" href="${indexFile}">Close</a>${projectArticle(p)}</aside>`
       : projectArticle(p);
-    files[projectFile.get(p.id)] = shell({ title: p.title, current: `project:${p.id}`, body });
+    files[projectFile.get(p.id)] = shell({ title: p.title, current: `project:${p.id}`, body, script: L.project.media === 'slideshow' ? SLIDES : '' });
   }
   for (const [id, file] of workFile) files[file] = shell({ title: work.get(id).title, current: `work:${id}`, body: workArticle(work.get(id)) });
   for (const pg of site.pages) {
@@ -339,6 +355,27 @@ export function renderSite(site, { mediaBase = 'media/', css = '' } = {}) {
   }
   return { files, media };
 }
+
+// A slideshow: one picture at a time, with previous and next and a count, as the original had.
+const SLIDES = `<script>
+for (const run of document.querySelectorAll(".work[data-media='slideshow'] .work-media")) {
+  const n = run.children.length;
+  if (n < 2) continue;
+  const bar = document.createElement('div');
+  bar.className = 'slides-bar';
+  bar.innerHTML = '<button type="button" aria-label="Previous">←</button><span></span><button type="button" aria-label="Next">→</button>';
+  run.after(bar);
+  const [prev, count, next] = bar.children;
+  const at = () => Math.round(run.scrollLeft / Math.max(1, run.clientWidth));
+  const show = () => { count.textContent = (at() + 1) + ' / ' + n; };
+  const go = (d) => run.scrollTo({ left: ((at() + d + n) % n) * run.clientWidth, behavior: 'smooth' });
+  prev.onclick = () => go(-1);
+  next.onclick = () => go(1);
+  run.addEventListener('click', (e) => { if (e.target.closest('img, video')) go(1); });
+  run.addEventListener('scroll', () => requestAnimationFrame(show));
+  show();
+}
+</script>`;
 
 // Section filters, the gallery/list switch and the column count.
 const SCRIPT = `<script>
