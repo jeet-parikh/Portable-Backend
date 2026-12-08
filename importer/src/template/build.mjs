@@ -83,13 +83,16 @@ const SKIP = /^\/(cart|checkout|account|login|signin|sign-in|register|search|bas
 function choosePages(site, crawl) {
   const keys = ['/'];
   const crawled = (crawl?.pages || []).map((p) => pathOf(p.url)).filter((p) => p && !SKIP.test(p));
+  // Project pages first (new projects are made from one): the first two on the home page (usually
+  // regular bodies of work) and the biggest (the longest list to learn the layout from).
+  const shown = site.projects.filter((p) => !p.hidden && p.sourceUrl && pathOf(p.sourceUrl) !== '/' && p.works.length >= 2);
+  const byHome = site.home.map((id) => shown.find((p) => p.id === id)).filter(Boolean);
+  const projs = [...byHome.slice(0, 2), [...shown].sort((a, b) => b.works.length - a.works.length)[0]].filter(Boolean);
+  for (const p of projs) if (!keys.includes(pathOf(p.sourceUrl))) keys.push(pathOf(p.sourceUrl));
   for (const pg of site.pages) {
     const hit = crawled.find((p) => p !== '/' && (slugify(p.split('/').pop()) === pg.id || slugify(p.split('/').pop()) === slugify(pg.title)));
     if (hit && !keys.includes(hit)) keys.push(hit);
   }
-  const projs = site.projects.filter((p) => !p.hidden && p.sourceUrl && pathOf(p.sourceUrl) !== '/')
-    .sort((a, b) => b.works.length - a.works.length).slice(0, 2);
-  for (const p of projs) if (!keys.includes(pathOf(p.sourceUrl))) keys.push(pathOf(p.sourceUrl));
   for (const p of crawled) if (p.split('/').length === 2 && !keys.includes(p)) keys.push(p);
   return keys.slice(0, 12);
 }
@@ -177,8 +180,11 @@ export async function buildTemplates(run, { log = console.log } = {}) {
   }
   await cp(path.join(dist, '_portable'), path.join(out, 'shared', '_portable'), { recursive: true });
 
-  // A project page that new and uncopied projects are made from: the copied one with the most works tied.
-  const projectTemplate = pages.filter((p) => p.kind === 'project' && p.lists).sort((a, b) => b.lists - a.lists)[0]?.key || null;
+  // A project page that new and uncopied projects are made from: the plainest copied one (fewest
+  // lists; a page scattering single pictures, like an archive, has many), then the earliest on the
+  // home page, which is usually a regular body of work.
+  const homeAt = (p) => { const i = site.home.indexOf(p.id); return i < 0 ? Infinity : i; };
+  const projectTemplate = pages.filter((p) => p.kind === 'project' && p.lists).sort((a, b) => a.lists - b.lists || homeAt(a) - homeAt(b))[0]?.key || null;
   const known = [...site.works.map((w) => `work:${w.id}`), ...site.projects.map((p) => `project:${p.id}`)];
   const index = { url, madeAt: Date.now(), pages, projectTemplate, known, check: null };
   await writeFile(path.join(out, 'index.json'), JSON.stringify(index, null, 1));

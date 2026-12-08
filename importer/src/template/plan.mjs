@@ -84,12 +84,12 @@ export function planPage({ lists, site, known, page, as = null, have = null }) {
     const ids = new Set(xs.flatMap((x) => x.ids));
     const proj = xs[0].proj;
     // This page made from another project's page: its lists of that project's works show this
-    // project's instead, shared out over them in the sizes they had.
+    // project's instead: the lists filled in turn, each up to the size it had, the rest in the last.
     if (proj && as && proj.id === page.id) {
-      const want = as.works.map((id) => `work:${id}`), total = xs.reduce((s, x) => s + x.own.length, 0);
+      const want = as.works.filter((id) => works.get(id) && !works.get(id).hidden).map((id) => `work:${id}`);
       let at = 0;
       xs.forEach((x, i) => {
-        const n = i === xs.length - 1 ? want.length - at : Math.round(want.length * x.own.length / total);
+        const n = i === xs.length - 1 ? want.length - at : x.own.length;
         orders.set(x, want.slice(at, at + n)); at += n;
         replaced.add(x);
       });
@@ -159,6 +159,6 @@ export function planPage({ lists, site, known, page, as = null, have = null }) {
     const p = projects.get(id);
     if (p && !p.hidden && !knownSet.has(`project:${p.id}`) && linkable(p)) navNew.push({ key: `project:${p.id}`, title: p.title || 'Untitled', href: projectPath(p) + '/' });
   }
-  plan.$page = { fields, nav, navNew };
+  plan.$page = { fields, nav, navNew, as: as ? `project:${as.id}` : null };
   return plan;
 }
