@@ -105,7 +105,9 @@ export function planPage({ lists, site, known, orders: was = null, page, as = nu
     // Reordered in the studio (the order differs from the one imported): the lists follow it.
     const then = was?.[proj ? proj.id : 'home']?.map((id) => `${proj ? 'work' : 'project'}:${id}`);
     const reordered = then && JSON.stringify(coll.filter((k) => then.includes(k))) !== JSON.stringify(then.filter((k) => coll.includes(k)));
-    if (ids.size < size * (proj ? 0.5 : 0.6)) {
+    // (on the project's own page, its list is its list, however few it showed: new works join it)
+    const ownPage = proj && page.kind === 'project' && page.id === proj.id;
+    if (ids.size < size * (proj ? 0.5 : 0.6) && !ownPage) {
       // A few picked ones stay as picked, in the new order.
       if (reordered) for (const x of xs) orders.set(x, [...x.own].sort((a, b) => coll.indexOf(a) - coll.indexOf(b)));
       continue;
