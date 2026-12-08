@@ -21,7 +21,12 @@ export function detect() {
   for (const img of all('img')) {
     const r = img.getBoundingClientRect();
     const src = img.getAttribute('src') || '';
-    if (r.width >= 60 && r.height >= 60 && !src.startsWith('data:') && !/\.svg(\?|$)/i.test(src) && !inChrome(img)) pics.push(img);
+    // (A copied picture of a work counts at any size: some builders size pictures by script, and
+    // the page is read here with scripts off.)
+    // A lazy loader's picture (data-src/data-srcset) too: its script gives it its size.
+    const lazy = /^(https?:)?\/\//.test(img.getAttribute('data-src') || img.getAttribute('data-srcset') || '');
+    const big = (r.width >= 60 && r.height >= 60) || /\/_?media\/[0-9a-f]{12}\.webp/.test(src) || lazy;
+    if (big && (lazy || !src.startsWith('data:')) && !/\.svg(\?|$)/i.test(src) && !inChrome(img)) pics.push(img);
   }
   for (const el of all('div, span, a, figure, section')) {
     const bg = getComputedStyle(el).backgroundImage;
@@ -77,7 +82,7 @@ export function detect() {
       const parts = partsOf.get(it) || [];
       for (const p of parts) p.setAttribute('data-pt-part', `${listId}-${i}`);
       const imgs = [...it.querySelectorAll('img'), ...(it.shadowRoot ? it.shadowRoot.querySelectorAll('img') : [])];
-      const srcs = imgs.flatMap((im) => [im.getAttribute('src'), ...['data-src', 'data-lazy', 'data-original', 'data-url', 'data-image'].map((a) => im.getAttribute(a)), ...(im.getAttribute('srcset') || '').split(/,\s+/).map((s) => s.trim().split(/\s+/)[0])]).filter(Boolean);
+      const srcs = imgs.flatMap((im) => [im.getAttribute('src'), ...['data-src', 'data-lazy', 'data-original', 'data-url', 'data-image'].map((a) => im.getAttribute(a)), ...[im.getAttribute('srcset'), im.getAttribute('data-srcset')].filter(Boolean).join(', ').split(/,\s+/).map((s) => s.trim().split(/\s+/)[0])]).filter(Boolean);
       for (const el of [it, ...it.querySelectorAll('*')]) { const bg = getComputedStyle(el).backgroundImage; const m = bg && bg.match(/url\("?([^")]+)"?\)/); if (m) srcs.push(m[1]); }
       const links = [it.closest('a'), it.hasAttribute('href') ? it : null, ...it.querySelectorAll('a[href], [data-pt-link]')].filter(Boolean).map((a) => a.getAttribute('href')).filter(Boolean);
       for (const p of parts) links.push(...[...p.querySelectorAll('a[href]')].map((a) => a.getAttribute('href')));
@@ -116,7 +121,7 @@ export function annotate({ keys, srcKey, layouts = {}, page = {} }) {
   for (let i = 0; i < roots.length; i++) for (const el of roots[i].querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
   // Each picture: which work it shows.
   for (const r of roots) for (const im of r.querySelectorAll('img')) {
-    const all = [im.getAttribute('src'), ...['data-src', 'data-lazy', 'data-original', 'data-url', 'data-image'].map((a) => im.getAttribute(a)), ...(im.getAttribute('srcset') || '').split(/,\s+/).map((x) => x.trim().split(/\s+/)[0])].filter(Boolean);
+    const all = [im.getAttribute('src'), ...['data-src', 'data-lazy', 'data-original', 'data-url', 'data-image'].map((a) => im.getAttribute(a)), ...[im.getAttribute('srcset'), im.getAttribute('data-srcset')].filter(Boolean).join(', ').split(/,\s+/).map((x) => x.trim().split(/\s+/)[0])].filter(Boolean);
     const k = all.map((u) => srcKey[u]).find(Boolean);
     if (k) im.setAttribute('data-pt-img', k);
   }
@@ -146,7 +151,13 @@ export function annotate({ keys, srcKey, layouts = {}, page = {} }) {
   const inItem = (el) => !!el.closest('[data-pt-item], [data-pt-part]');
   // Page-level fields: the project's title, year and statement on its page; a text page's blocks.
   // The element marked is the smallest one whose whole text is the value.
-  const leaves = [...document.body.querySelectorAll('*')].filter((e) => !inItem(e) && !/^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT)$/.test(e.tagName));
+  // (Not a link to this same page: that's its entry in the menu, which names the project too.)
+  const pathOf0 = (u) => { try { return decodeURIComponent(new URL(u, location.href).pathname).replace(/\/index\.html?$/i, '').replace(/\/+$/, '') || '/'; } catch { return null; } };
+  const selfPath = page.self || pathOf0(location.href);
+  const isSelf = (a) => !!a && !a.getAttribute('href').startsWith('#') && pathOf0(a.getAttribute('href')) === selfPath;
+  // (inside such a link, or wrapping one)
+  const toSelf = (e) => isSelf(e.closest('a[href]')) || [...e.querySelectorAll('a[href]')].some(isSelf);
+  const leaves = [...document.body.querySelectorAll('*')].filter((e) => !inItem(e) && !toSelf(e) && !/^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT)$/.test(e.tagName));
   for (const [field, value] of Object.entries(page.fields || {})) {
     const v = norm(value);
     if (!v) continue;
@@ -170,6 +181,8 @@ export function annotate({ keys, srcKey, layouts = {}, page = {} }) {
     // A menu entry names the project ("Enter" or "See more" linking there isn't one, and keeps its words).
     const named = (page.navTitles?.[page.nav?.[p]] || '') === a.textContent.replace(/\s+/g, ' ').trim().toLowerCase();
     if (p !== self && page.nav?.[p] && named) a.setAttribute('data-pt-nav', page.nav[p]);
+    // This page's own entry: on a page made from this one, the new project's entry takes its highlight.
+    if (p === self && page.nav?.[p]) a.setAttribute('data-pt-self', '');
   }
   // Things a site reveals with a scroll animation start hidden; the copy has no such script, so show them.
   const reveal = document.createElement('style');
@@ -427,7 +440,14 @@ export function fill(plan) {
   }
   const navs = [...document.querySelectorAll('a[data-pt-nav]')];
   // A menu link with its list item, when it has one of its own.
-  const entry = (a) => { const li = a.closest('li'); return li && li.querySelectorAll('a').length === 1 ? li : a; };
+  // (or the box it sits alone in: <li>, or a builder's <div> per entry, up to two levels up)
+  const entry = (a) => {
+    const li = a.closest('li');
+    if (li && li.querySelectorAll('a').length === 1) return li;
+    let e = a;
+    for (let i = 0; i < 2 && e.parentElement && e.parentElement !== document.body && e.parentElement.querySelectorAll('a').length === 1 && !/^(NAV|HEADER|UL|OL)$/.test(e.parentElement.tagName); i++) e = e.parentElement;
+    return e;
+  };
   for (const a of navs) {
     const it = pg.nav?.[a.getAttribute('data-pt-nav')];
     if (!it) continue;
@@ -436,23 +456,63 @@ export function fill(plan) {
     if (leaf && it.title && n(leaf.textContent) !== n(it.title)) leaf.textContent = it.title;
   }
   // New projects join the menu after the last project link there, looking the same.
-  const live = navs.filter((a) => a.isConnected);
+  // (The page's own entry counts as one of the menu's, though it isn't renamed.)
+  const live = [...document.querySelectorAll('a[data-pt-nav], a[data-pt-self]')];
+  const inMenu = (a) => { for (let x = a; x && x !== document.body; x = x.parentElement) if (x.matches('nav, header, [role="navigation"]') || /(^|[-_\s])(nav|menu|navigation)([-_\s]|$)/i.test(x.getAttribute('class') || '')) return true; return false; };
+  // Classes and marks that say "this is the page you're on", not copied to a new entry.
+  const CURRENT = /^(active|current|is-active|is-current|selected|.*[-_](active|current|selected))$/i;
+  const plain = (c) => { for (const x of [c, ...c.querySelectorAll('*')]) { for (const k of [...x.classList]) if (CURRENT.test(k)) x.classList.remove(k); x.removeAttribute('aria-current'); x.removeAttribute('data-pt-self'); x.removeAttribute('data-pt-field'); } };
   if (live.length && pg.navNew?.length) {
     const groups = new Map();
     for (const a of live) { const box = entry(a).parentNode; if (!groups.has(box)) groups.set(box, []); groups.get(box).push(a); }
     for (const [, as] of groups) {
-      if (as.length < 2) continue; // a menu, not a lone "next project" link
-      let after = entry(as[as.length - 1]);
+      // A menu, not a lone "next project" link: two entries or more, or one in the site's navigation.
+      if (as.length < 2 && !inMenu(as[0])) continue;
+      const last = entry(as[as.length - 1]);
+      const model = entry([...as].reverse().find((a) => a.hasAttribute('data-pt-nav')) || as[as.length - 1]);
+      let after = last;
+      // What separates the menu's entries, to put between the new ones too: line breaks after the
+      // last entry (the new ones go after those, each followed by the same), else what comes between
+      // the last two (" / ", a comma).
+      const blank = (x) => x.nodeType === 3 && !x.textContent.trim();
+      const trail = [];
+      for (let x = last.nextSibling; x && (blank(x) || (x.nodeType === 1 && x.tagName === 'BR')); x = x.nextSibling) trail.push(x);
+      let before = [], behind = [];
+      if (trail.some((x) => x.nodeType === 1)) { after = trail[trail.length - 1]; behind = trail; }
+      else if (as.length >= 2) {
+        const prev = entry(as[as.length - 2]), sep = [];
+        if (prev.parentNode === last.parentNode) for (let x = prev.nextSibling; x && x !== last; x = x.nextSibling) sep.push(x);
+        if (sep.length <= 4 && !sep.some((x) => x.nodeType === 1 && (x.matches('a') || x.querySelector('a')))) before = sep;
+      }
       for (const it of pg.navNew) {
-        const c = after.cloneNode(true);
+        for (const s of before) { const k = s.cloneNode(true); after.after(k); after = k; }
+        const c = model.cloneNode(true);
+        plain(c);
         const a = c.matches('a') ? c : c.querySelector('a');
         a.setAttribute('href', it.href);
         a.setAttribute('data-pt-nav', it.key);
-        a.classList.remove('active', 'current', 'is-active', 'selected');
         const leaf = [a, ...a.querySelectorAll('*')].filter((x) => x.children.length === 0 && x.textContent.trim()).pop();
         if (leaf) leaf.textContent = it.title;
         after.after(c);
         after = c;
+        for (const s of behind) { const k = s.cloneNode(true); after.after(k); after = k; }
+      }
+    }
+  }
+  // A page made from another project's page: the highlight (classes only that entry has) moves to
+  // the shown project's entry.
+  if (pg.as) {
+    for (const meA of document.querySelectorAll('a[data-pt-self]')) {
+      const box = entry(meA).parentNode;
+      const toA = box && [...box.querySelectorAll(`a[data-pt-nav="${pg.as}"]`)][0];
+      if (!toA) continue;
+      const peers = [...box.querySelectorAll('a[data-pt-nav]')].filter((x) => x !== toA);
+      // On the link, and on the box it sits in (some builders mark that).
+      for (const [me, to, ps] of [[meA, toA, peers], [entry(meA), entry(toA), peers.map(entry)]]) {
+        const own = [...me.classList].filter((c) => ps.length && !ps.some((x) => x.classList.contains(c)));
+        if (!own.length || me === to) continue;
+        me.classList.remove(...own);
+        to.classList.add(...own);
       }
     }
   }
