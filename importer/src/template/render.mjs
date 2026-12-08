@@ -34,12 +34,24 @@ export async function pagesOf(tdir, site) {
   const index = await indexOf(tdir);
   const projects = new Map(site.projects.map((p) => [p.id, p]));
   const out = [];
+  const tpl = index.pages.find((p) => p.key === index.projectTemplate);
   for (const entry of index.pages) {
-    if (entry.kind === 'project' && (!projects.get(entry.id) || projects.get(entry.id).hidden)) continue;
+    const proj = entry.kind === 'project' && projects.get(entry.id);
+    if (entry.kind === 'project' && (!proj || proj.hidden)) continue;
     if (entry.kind === 'page' && !site.pages.some((p) => p.id === entry.id)) continue;
+    // A project page whose pictures aren't in any list we found (placed one by one) can't take new
+    // works or a new order: once the artist adds or reorders, it's drawn like the site's other
+    // project pages.
+    const then = index.orders?.[entry.id];
+    if (proj && entry.workLists === 0 && then && tpl && tpl !== entry) {
+      const now = proj.works.filter((id) => then.includes(id) || site.works.some((w) => w.id === id && !w.hidden));
+      if (now.some((id) => !then.includes(id)) || JSON.stringify(now) !== JSON.stringify(then.filter((id) => now.includes(id)))) {
+        out.push({ key: entry.key, entry: tpl, as: proj });
+        continue;
+      }
+    }
     out.push({ key: entry.key, entry, as: null });
   }
-  const tpl = index.pages.find((p) => p.key === index.projectTemplate);
   if (tpl) {
     const have = new Set(out.map((p) => p.key));
     for (const p of site.projects) {
