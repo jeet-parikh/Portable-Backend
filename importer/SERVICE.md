@@ -20,7 +20,7 @@ All calls but `/health` and preview links need
 
 | Call | What it does |
 |---|---|
-| `POST /imports` `{"url": "...", "owner": true, "by": "<user id>"}` | Starts an import. `owner` is the artist's "this is my site" checkbox; it must be `true`. `by` is optional (stored in Supabase as `requested_by`). Answers `202` with the job. |
+| `POST /imports` `{"url": "...", "owner": true, "by": "<user id>"}` | Starts an import. `owner` is the artist's "this is my site" checkbox; it must be `true`. `by` is optional (stored in Supabase as `requested_by`). Answers `202` with the job; `200` with the existing job if the same site is already queued or running; `429` with a message to show when over a limit (see Settings). |
 | `GET /imports/:id` | The job (below). Poll every few seconds while `status` is `queued` or `running`. |
 | `GET /imports/:id/site` | `site.json`, once `done`. Pictures in it are `media/<file>` paths. |
 | `GET /imports/:id/media/<file>` | One copied picture. |
@@ -72,10 +72,13 @@ step; the key in it is the job id signed with the service token.
 | Variable | Default | |
 |---|---|---|
 | `SERVICE_TOKEN` | none | Required unless the service listens on 127.0.0.1 only. |
-| `ANTHROPIC_API_KEY` | none | The model. |
+| `ANTHROPIC_API_KEY` | none | The model. Paste the bare key, without quote marks. `GET /health` says `"model": "ok"` when the key works, `"rejected (401)"` when it doesn't. A rejected key doesn't stop imports: they quietly keep the layout-only structure. |
 | `IMPORT_MAX_USD` | 3 | Model spend cap per import. Once reached, the remaining pages keep the layout-only draft. |
 | `MAX_CONCURRENT` | 2 | Imports at once. |
 | `IMPORT_TIMEOUT_MIN` | 20 | Longer imports are stopped. |
+| `IMPORTS_PER_DAY` | 200 | Imports started in a day (UTC), all told. Over it, `POST /imports` answers `429`. `0` = no limit. |
+| `IMPORTS_PER_VISITOR_HOUR` | 6 | Imports one visitor can start in an hour. The visitor is the `x-portable-visitor` header (the app's proxy should set it to the browser's address), else `by`, else the caller's address. |
+| `MAX_QUEUED` | 20 | Imports waiting to start. Over it, `POST /imports` answers `429`. |
 | `DATA_DIR` | `./data/imports` | Where imports are kept. |
 | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | none | When set, finished imports are also stored in Supabase: run `supabase/imports.sql` once first. |
 

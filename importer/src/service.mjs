@@ -26,6 +26,7 @@
 //   MAX_CONCURRENT      imports at once (2; each runs its own browser)
 //   IMPORT_MAX_USD      model spend cap per import (3)
 //   IMPORT_TIMEOUT_MIN  an import still running after this is stopped (20)
+//   IMPORTS_PER_DAY, IMPORTS_PER_VISITOR_HOUR, MAX_QUEUED   limits on starting imports (200, 6, 20; 0 = none)
 //   ANTHROPIC_API_KEY   the model; without it imports use the layout-only draft
 //   SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY   also store results in Supabase
 //
@@ -42,6 +43,7 @@ import { pageFile } from './template/render.mjs';
 import { storageFor } from './storage.mjs';
 import { isPublicHost } from './netguard.mjs';
 import { sitesFor } from './sites.mjs';
+import { checkModel } from './llm.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const TOKEN = process.env.SERVICE_TOKEN || '';
@@ -92,6 +94,31 @@ function normalUrl(raw) {
   if (/^(\d+\.){3}\d+$/.test(u.hostname) || u.hostname.startsWith('[')) return null;
   u.hash = '';
   return u.toString();
+}
+
+// Limits on starting imports, so a stranger can't run up the model bill or bury the queue.
+// Imports a day, all told; imports an hour for one visitor (the app's proxy names them with
+// x-portable-visitor; else the user id given as `by`, else the address the request came from);
+// and imports waiting at once.
+const PER_DAY = Number(process.env.IMPORTS_PER_DAY || 200);
+const PER_VISITOR_HOUR = Number(process.env.IMPORTS_PER_VISITOR_HOUR || 6);
+const MAX_QUEUED = Number(process.env.MAX_QUEUED || 20);
+const startedBy = new Map(); // visitor -> times their imports started, this past hour
+let today = { day: '', n: 0 };
+function refuse(req, by) {
+  if (queue.length >= MAX_QUEUED) return 'Portable is busy importing other sites. Try again in a few minutes.';
+  const day = new Date().toISOString().slice(0, 10);
+  if (today.day !== day) today = { day, n: 0 };
+  if (PER_DAY > 0 && today.n >= PER_DAY) return 'Portable has imported as many sites as it can today. Try again tomorrow.';
+  const who = String(req.headers['x-portable-visitor'] || by || req.socket.remoteAddress || '').split(',')[0].trim().slice(0, 100);
+  const hour = Date.now() - 3600000;
+  const mine = (startedBy.get(who) || []).filter((t) => t > hour);
+  if (PER_VISITOR_HOUR > 0 && who && mine.length >= PER_VISITOR_HOUR) return 'That’s a lot of imports at once. Try again in an hour.';
+  mine.push(Date.now());
+  startedBy.set(who, mine);
+  if (startedBy.size > 5000) for (const [k, ts] of startedBy) if (!ts.some((t) => t > hour)) startedBy.delete(k);
+  today.n++;
+  return null;
 }
 
 async function create(url, by) {
@@ -251,11 +278,24 @@ for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, async () => {
   process.exit(0);
 });
 
+// Whether the model key works, for /health: a rejected key otherwise only shows as imports
+// quietly falling back to the layout-only structure. Checked at start and every 10 minutes.
+let model = { state: 'unchecked', at: 0 };
+const refreshModel = () => {
+  if (Date.now() - model.at < 600000) return;
+  model.at = Date.now();
+  checkModel().then((state) => {
+    model = { state, at: Date.now() };
+    if (state !== 'ok') console.error(`model: ${state}`);
+  });
+};
+refreshModel();
+
 createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   const parts = u.pathname.split('/').filter(Boolean);
   try {
-    if (u.pathname === '/health') return send(res, 200, { ok: true, running: running.size, queued: queue.length });
+    if (u.pathname === '/health') { refreshModel(); return send(res, 200, { ok: true, running: running.size, queued: queue.length, model: model.state }); }
     if (parts[0] === 'preview' && req.method === 'GET') {
       const id = fromPreviewKey(parts[1] || '');
       if (!id || jobs.get(id)?.status !== 'done') return fail(res, 404, 'not found');
@@ -283,7 +323,13 @@ createServer(async (req, res) => {
       if (b.owner !== true) return fail(res, 400, 'Confirm this is your own site (owner: true).');
       const again = b.reuse === true && latestDone(url);
       if (again) return send(res, 200, view(again));
-      return send(res, 202, view(await create(url, typeof b.by === 'string' ? b.by.slice(0, 200) : null)));
+      // The same site already on its way: that import, not a second one.
+      const going = [...jobs.values()].find((j) => j.url === url && (j.status === 'queued' || j.status === 'running'));
+      if (going) return send(res, 200, view(going));
+      const by = typeof b.by === 'string' ? b.by.slice(0, 200) : null;
+      const no = refuse(req, by);
+      if (no) return fail(res, 429, no);
+      return send(res, 202, view(await create(url, by)));
     }
     if (parts.length === 1 && req.method === 'GET') {
       return send(res, 200, [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 100).map(view));
