@@ -169,8 +169,36 @@ export function annotate({ keys, srcKey, layouts = {}, page = {} }) {
   for (const [field, value] of Object.entries(page.fields || {})) {
     const v = norm(value);
     if (!v) continue;
-    const hits = leaves.filter((e) => { const t = norm(e.textContent); return t === v || t.replace(/^["“”'‘’]+|["“”'‘’]+$/g, '').trim() === v; });
+    // (line breaks on the page are <br>s or paragraphs, with no space in the text: compared without spaces)
+    const sv = v.replace(/\s+/g, '');
+    const hits = leaves.filter((e) => { const t = norm(e.textContent); return t === v || t.replace(/^["“”'‘’]+|["“”'‘’]+$/g, '').trim() === v || (sv.length > 20 && t.replace(/\s+/g, '') === sv); });
     const smallest = hits.filter((e) => !hits.some((o) => o !== e && e.contains(o)));
+    // A paragraph of a text written with <br>s between paragraphs: the run of words between
+    // breaks that is the value gets a <span> of its own.
+    if (!smallest.length && sv.length > 20) {
+      const sq = (x) => x.textContent.replace(/\s+/g, '').toLowerCase();
+      const holders = leaves.filter((e) => sq(e).includes(sv));
+      const e = holders.find((h) => !holders.some((o) => o !== h && h.contains(o)));
+      const ns = e ? [...e.childNodes] : [];
+      const isBr = (x) => x && x.nodeType === 1 && x.tagName === 'BR';
+      const inline = (x) => x.nodeType === 3 || (x.nodeType === 1 && /^(A|B|I|EM|STRONG|SPAN|SMALL|U|SUB|SUP|BR|MARK|S|CODE)$/.test(x.tagName));
+      found: for (let i = 0; i < ns.length; i++) {
+        if (isBr(ns[i]) || (i && !isBr(ns[i - 1]) && ns[i - 1].nodeType !== 8)) continue;
+        let t = '';
+        for (let j = i; j < ns.length; j++) {
+          if (!inline(ns[j])) break;
+          t += ns[j].textContent.replace(/\s+/g, '').toLowerCase();
+          if (t.length > sv.length) break;
+          if (t === sv && !isBr(ns[j]) && (j === ns.length - 1 || isBr(ns[j + 1]))) {
+            const span = document.createElement('span');
+            e.insertBefore(span, ns[i]);
+            span.append(...ns.slice(i, j + 1));
+            smallest.push(span);
+            break found;
+          }
+        }
+      }
+    }
     for (const e of smallest.slice(0, 2)) {
       if (e.hasAttribute('data-pt-field')) continue;
       e.setAttribute('data-pt-field', field);
@@ -493,7 +521,17 @@ export function fill(plan) {
     const w = el.getAttribute('data-pt-wrap');
     const text = w && v ? w.replace('{}', v) : v;
     if (!v) { el.remove(); continue; }
-    if (n(el.textContent) !== n(text)) el.textContent = text;
+    const sq = (x) => String(x || '').replace(/\s+/g, '').toLowerCase();
+    if (sq(el.textContent) === sq(text)) continue; // unchanged: exactly as copied
+    if (!/\n/.test(text) || w) { el.textContent = text; continue; }
+    // Lines and paragraphs: in the page's own paragraphs when it has them, else lines with <br>s.
+    const lines = (node, t) => { node.textContent = ''; t.split('\n').forEach((l, i) => { if (i) node.append(document.createElement('br')); node.append(l); }); };
+    const kids = [...el.children];
+    const paras = text.split(/\n\s*\n/).map((x) => x.trim()).filter(Boolean);
+    if (kids.length && kids.every((k) => /^(P|DIV|H[1-6]|LI|BLOCKQUOTE)$/.test(k.tagName)) && ![...el.childNodes].some((x) => x.nodeType === 3 && x.data.trim())) {
+      paras.forEach((t, i) => { let k = kids[i]; if (!k) { k = kids[kids.length - 1].cloneNode(false); el.append(k); } lines(k, t); });
+      for (const k of kids.slice(paras.length)) k.remove();
+    } else lines(el, text.replace(/\n\s*\n/g, '\n\n'));
   }
   const navs = [...document.querySelectorAll('a[data-pt-nav]')];
   // A menu link with its list item, when it has one of its own.
