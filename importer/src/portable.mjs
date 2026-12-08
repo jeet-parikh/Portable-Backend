@@ -559,11 +559,26 @@ if (main) {
     return buildTheme(run);
   });
   const site = await step('convert to Portable', () => convert(theme));
-  // The site in its own look, for the artist to check before going on.
+  // Their own pages, as templates the data fills (src/template/). When the copy doesn't come out
+  // close to the original, or fails, the site is drawn in Portable's rebuild of their look instead.
+  const copy = await step('copy their site', async () => {
+    const { buildTemplates } = await import('./template/build.mjs');
+    try { return await buildTemplates(run); }
+    catch (e) { console.log(`  copy failed: ${e.message}; using the rebuild`); return null; }
+  });
+  // The site as the artist will get it, for them to check before going on.
   await step('draw the preview', async () => {
+    await rm(path.join(out, 'look'), { recursive: true, force: true });
+    if (copy?.check?.ok) {
+      const { writeSite, closeBrowser } = await import('./template/render.mjs');
+      await writeSite(path.join(run, 'template'), site, path.join(out, 'look'));
+      await closeBrowser();
+      console.log('  design: their copied site');
+      return;
+    }
+    console.log(`  design: the rebuild${copy ? ` (the copy scored ${JSON.stringify(copy.check?.scores || {})})` : ''}`);
     const { renderSite, lookCss } = await import('./look/render.mjs');
     const { files } = renderSite(site, { mediaBase: '../media/', css: await lookCss() });
-    await rm(path.join(out, 'look'), { recursive: true, force: true });
     await mkdir(path.join(out, 'look'), { recursive: true });
     for (const [name, html] of Object.entries(files)) await writeFile(path.join(out, 'look', name), html);
   });

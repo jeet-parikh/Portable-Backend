@@ -1,0 +1,137 @@
+// Planning, in Node: which work or project each item of a copied page shows (tie), and what each
+// list of a template should show now (planPage). The page side is in inpage.mjs.
+
+import { createHash } from 'node:crypto';
+import { imageKey } from '../dom.mjs';
+
+export const sha = (s) => createHash('sha1').update(s).digest('hex').slice(0, 12);
+/** A picture's file name in media/: the copier may already have pointed it at /_media/. */
+export const mediaKey = (u) => { const m = /\/_?media\/([0-9a-f]{12})\.webp/.exec(u); return m ? m[1] : sha(imageKey(new URL(u, 'https://x').href)); };
+/** A page's path: "/", "/about", "/art/paintings" (no trailing slash). */
+export const pathOf = (u) => { try { return decodeURIComponent(new URL(u, 'https://x').pathname).replace(/\/index\.html?$/i, '').replace(/\/+$/, '') || '/'; } catch { return null; } };
+const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+const mediaName = (w) => w.photo.uri.replace(/^media\//, '').replace(/\.webp$/, '');
+
+/** Where a project's page is: its old address, or /<id> for one made in Portable. */
+export const projectPath = (p) => (p.sourceUrl && pathOf(p.sourceUrl)) || `/${p.id}`;
+
+export function lookups(site) {
+  const worksByMedia = new Map();
+  for (const w of site.works) { const k = mediaName(w); if (!worksByMedia.has(k)) worksByMedia.set(k, []); worksByMedia.get(k).push(w); }
+  const projectByPath = new Map(site.projects.filter((p) => p.sourceUrl).map((p) => [pathOf(p.sourceUrl), p]));
+  // One picture can belong to several works (the same piece under two projects, the extra copies
+  // hidden): the one in this page's project, else one that's shown.
+  const workFor = (k, here) => {
+    const ws = worksByMedia.get(k);
+    if (!ws) return null;
+    const proj = here && projectByPath.get(here);
+    return (proj && ws.find((w) => w.project === proj.id && !w.hidden)) || ws.find((w) => !w.hidden) || ws[0];
+  };
+  /** The work or project an item of a page at `here` shows: by a link to a project's page, else by its picture. */
+  const keyOf = (item, here) => {
+    for (const l of item.links) {
+      const p = pathOf(l);
+      if (!p || p === here) continue; // a lightbox or anchor on this same page
+      const proj = projectByPath.get(p);
+      if (proj) return { key: `project:${proj.id}`, fields: { title: norm(proj.title), year: norm(proj.year) } };
+    }
+    for (const s of item.srcs) {
+      let k;
+      try { k = mediaKey(s); } catch { continue; }
+      const w = workFor(k, here);
+      if (w) return { key: `work:${w.id}`, fields: { title: norm(w.title), caption: norm(w.caption), year: norm(w.year), size: norm(w.size), material: norm(w.material) } };
+    }
+    return null;
+  };
+  return { worksByMedia, projectByPath, workFor, keyOf };
+}
+
+/**
+ * What a template page shows now.
+ *   lists     readLists() of the template
+ *   known     keys the site had when the template was made (anything else is new since)
+ *   page      {kind, id}: the page this template was made from
+ *   as        for a project page made from another project's page: the project to show
+ * Returns the plan fill() takes: {<listId>: {order, entities, positioned}, $page: {fields, nav, navNew}}.
+ */
+export function planPage({ lists, site, known, page, as = null, have = null }) {
+  // Links go only to pages the site has (have: their paths); a project without one isn't linked.
+  const linkable = (p) => !have || have.has(projectPath(p));
+  const knownSet = new Set(known);
+  const byId = (arr) => new Map(arr.map((x) => [x.id, x]));
+  const works = byId(site.works), projects = byId(site.projects);
+  const shownWorks = (p) => p.works.filter((id) => works.get(id) && !works.get(id).hidden);
+  const plan = {};
+  for (const list of lists) {
+    let own = list.items.map((i) => i.key).filter(Boolean);
+    if (!own.length) continue;
+    const ids = own.map((k) => k.split(':')[1]);
+    const kind = own[0].split(':')[0];
+    // The page's own order stands. Things added since join after whatever comes before them in the
+    // collection the list mirrors (a project's works, or the home page's projects).
+    let coll = null;
+    if (kind === 'work') {
+      const proj = site.projects.find((p) => ids.filter((id) => p.works.includes(id)).length >= ids.length * 0.6);
+      // This page made from another project's page: its list of that project's works shows this project instead.
+      if (as && proj && proj.id === page.id) { coll = as.works.map((id) => `work:${id}`); own = []; }
+      // Only a list that shows most of the project mirrors it; a few picked works stay as picked.
+      else if (proj && ids.length >= shownWorks(proj).length * 0.5) coll = proj.works.map((id) => `work:${id}`);
+    } else {
+      const home = site.home.filter((id) => projects.has(id));
+      if (ids.filter((id) => home.includes(id)).length >= home.length * 0.6) coll = home.map((id) => `project:${id}`);
+    }
+    const order = [...own];
+    for (const [n, k] of (coll || []).entries()) {
+      if (order.includes(k) || (knownSet.has(k) && !(as && !own.length))) continue;
+      const before = coll.slice(0, n).reverse().find((x) => order.includes(x));
+      order.splice(before ? order.indexOf(before) + 1 : 0, 0, k);
+    }
+    const entities = {};
+    for (const key of order) {
+      const [k, id] = key.split(':');
+      const x = k === 'work' ? works.get(id) : projects.get(id);
+      if (!x || x.hidden) continue;
+      const coverW = k === 'project' ? works.get(x.cover) || works.get(shownWorks(x)[0]) : x;
+      entities[key] = {
+        picKey: k === 'project' && coverW ? `work:${coverW.id}` : key,
+        aspect: coverW?.photo?.height && coverW.photo.width ? coverW.photo.height / coverW.photo.width : 1,
+        title: x.title, caption: x.caption, year: x.year, size: x.size, material: x.material,
+        changed: true, // fill() rewrites only what differs from what's drawn
+        img: coverW ? `/media/${coverW.photo.uri.replace(/^media\//, '')}` : null,
+        href: k === 'project' && !own.includes(key) ? (linkable(x) ? projectPath(x) + '/' : '#') : null,
+      };
+    }
+    let positioned = null;
+    if (list.layout) {
+      positioned = { ...list.layout, heights: {} };
+      const keyOfItem = new Map(list.items.map((i) => [i.id, i.key]));
+      for (const [itemId, h] of list.layout.ids || []) if (keyOfItem.get(itemId)) positioned.heights[keyOfItem.get(itemId)] = h;
+    }
+    plan[list.id] = { order: order.filter((k) => entities[k]), entities, positioned };
+  }
+  // The page's own fields.
+  const fields = {};
+  const proj = page.kind === 'project' ? as || projects.get(page.id) : null;
+  if (proj) {
+    fields['project.title'] = proj.title || '';
+    fields['project.year'] = proj.year || '';
+    const marked = (page.statementMarks || 0);
+    const st = (proj.statement || []).filter(Boolean);
+    for (let i = 0; i < marked; i++) fields[`project.statement.${i}`] = i < marked - 1 ? st[i] || '' : st.slice(i).join(' ');
+  }
+  if (page.kind === 'page') {
+    const pg = site.pages.find((p) => p.id === page.id);
+    if (pg) {
+      fields['page.title'] = pg.title || '';
+      pg.blocks.forEach((b, i) => { if (b.text != null) fields[`page.block.${i}`] = b.text; });
+    }
+  }
+  const nav = {}, navNew = [];
+  for (const p of site.projects) nav[`project:${p.id}`] = { title: p.title, hidden: !!p.hidden };
+  for (const id of site.home) {
+    const p = projects.get(id);
+    if (p && !p.hidden && !knownSet.has(`project:${p.id}`) && linkable(p)) navNew.push({ key: `project:${p.id}`, title: p.title || 'Untitled', href: projectPath(p) + '/' });
+  }
+  plan.$page = { fields, nav, navNew };
+  return plan;
+}

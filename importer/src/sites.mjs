@@ -5,8 +5,11 @@
 //   site.json   the working copy the studio edits (Portable's format)
 //   meta.json   {slug, importId, owner, createdAt, updatedAt, publishedAt, pending}
 //   media/      every picture the site uses: the import's, and ones uploaded since
-//   live/       the published site: live/site.json and its pages, drawn in the
-//               site's own look. Replaced whole on each publish.
+//   template/   their own pages from the import, as templates the data fills (src/template/),
+//               when the copy came out close to the original (meta.design "copy")
+//   live/       the published site: live/site.json and its pages, drawn from template/
+//               (design "copy") or in Portable's rebuild of their look ("rebuild").
+//               Replaced whole on each publish. Phone pages, if any, are under live/_phone/.
 //
 //   POST /sites                    {importId, slug, by}  make a site from a finished import
 //   GET  /sites?by=<user id>       the sites someone made
@@ -28,6 +31,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { normalizeSite } from './portable-site.mjs';
 import { renderSite, lookCss } from './look/render.mjs';
+import { pageFile, renderPage, writeSite } from './template/render.mjs';
 
 const SLUG = /^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$/;
 // Names nobody gets: they'd be confusing as an address, or we need them.
@@ -60,8 +64,13 @@ export function sitesFor({ dir, importSite }) {
     await cp(path.join(found.dir, 'media'), path.join(dir, 'media'), { recursive: true }).catch(() => mkdir(path.join(dir, 'media'), { recursive: true }));
     const site = normalizeSite(found.site);
     await writeFile(path.join(dir, 'site.json'), JSON.stringify(site));
+    // Their own pages, when the import's copy of them came out close enough to the original.
+    const tdir = path.join(found.dir, '..', 'template');
+    const copy = await readJson(path.join(tdir, 'index.json'), null);
+    const design = copy?.check?.ok ? 'copy' : 'rebuild';
+    if (design === 'copy') await cp(tdir, path.join(dir, 'template'), { recursive: true });
     const now = Date.now();
-    const meta = { slug, importId, url: site.source.url, owner: by || null, createdAt: now, updatedAt: now, publishedAt: null, pending: [] };
+    const meta = { slug, importId, url: site.source.url, owner: by || null, design, createdAt: now, updatedAt: now, publishedAt: null, pending: [] };
     await saveMeta(meta);
     // A new site goes live as it was imported, so the address works straight away.
     await publish(slug);
@@ -113,11 +122,14 @@ export function sitesFor({ dir, importSite }) {
       const meta = await metaOf(slug);
       if (!meta) return null;
       const site = await readJson(path.join(home(slug), 'site.json'));
-      const files = await draw(site, 'media/');
       // Drawn to the side, then swapped in, so visitors never see half a site.
       const next = path.join(home(slug), `live.${randomBytes(4).toString('hex')}`);
-      await mkdir(next, { recursive: true });
-      for (const [name, html] of Object.entries(files)) await writeFile(path.join(next, name), html);
+      if (meta.design === 'copy') await writeSite(path.join(home(slug), 'template'), site, next);
+      else {
+        const files = await draw(site, 'media/');
+        await mkdir(next, { recursive: true });
+        for (const [name, html] of Object.entries(files)) await writeFile(path.join(next, name), html);
+      }
       await writeFile(path.join(next, 'site.json'), JSON.stringify(site));
       const old = path.join(home(slug), `old.${randomBytes(4).toString('hex')}`);
       await rename(path.join(home(slug), 'live'), old).catch(() => {});
@@ -165,7 +177,7 @@ export function sitesFor({ dir, importSite }) {
     if (!SLUG.test(slug || '') || req.method !== 'GET') return fail(res, 404, 'not found');
     // /s/<slug> -> /s/<slug>/ so the pages' relative links resolve.
     if (parts.length === 2 && !req.url.split('?')[0].endsWith('/')) { res.writeHead(301, { location: `/s/${slug}/` }); return res.end(); }
-    const rest = parts.slice(2).join('/');
+    const rest = await pageFile(path.join(home(slug), 'live'), parts.slice(2).join('/') + (req.url.split('?')[0].endsWith('/') && parts.length > 2 ? '/' : ''), req.headers['user-agent']);
     if (parts[2] === 'media') { const f = within(path.join(home(slug), 'media'), parts.slice(3).join('/')); return f ? sendFile(res, f, 'public, max-age=31536000, immutable') : fail(res, 404, 'not found'); }
     const f = within(path.join(home(slug), 'live'), rest);
     if (!f || f.endsWith('site.json')) return fail(res, 404, 'not found');
@@ -213,6 +225,8 @@ export function sitesFor({ dir, importSite }) {
     }
     if (parts[2] === 'draft' && req.method === 'GET') {
       // Drawn fresh each time: the studio shows edits as soon as they're saved.
+      const meta = await metaOf(slug);
+      if (meta.design === 'copy') return serveDraftCopy(req, res, slug, parts, url);
       const name = parts.slice(3).join('/') || 'index.html';
       if (parts.length === 3 && !url.pathname.endsWith('/')) { res.writeHead(301, { location: `${url.pathname}/` }); return res.end(); }
       let files;
@@ -221,6 +235,23 @@ export function sitesFor({ dir, importSite }) {
       return files[name] ? send(res, 200, files[name], 'text/html; charset=utf-8') : fail(res, 404, 'not found');
     }
     return fail(res, 404, 'not found');
+  }
+
+  /** The draft of a copied site: GET /sites/<slug>/draft/<page path>/ fills that page's template now. */
+  async function serveDraftCopy(req, res, slug, parts, url) {
+    const tdir = path.join(home(slug), 'template');
+    const rest = parts.slice(3);
+    if (rest[0] === 'media') { const f = within(path.join(home(slug), 'media'), rest.slice(1).join('/')); return f ? sendFile(res, f, 'private, max-age=31536000, immutable') : fail(res, 404, 'not found'); }
+    if (rest[0] === '_portable') { const f = within(path.join(tdir, 'shared', '_portable'), rest.slice(1).join('/')); return f ? sendFile(res, f, 'private, max-age=3600') : fail(res, 404, 'not found'); }
+    // Pages are folders: /about -> /about/ so the page's relative links resolve.
+    if (rest.at(-1) === 'index.html') rest.pop();
+    else if (!url.pathname.endsWith('/')) { res.writeHead(301, { location: `${url.pathname}/` }); return res.end(); }
+    const key = '/' + rest.map((p) => decodeURIComponent(p)).join('/');
+    const phone = /iPhone|iPod|Android.+Mobile|Mobile Safari|Windows Phone/i.test(req.headers['user-agent'] || '');
+    let html;
+    try { html = await renderPage(tdir, await readJson(path.join(home(slug), 'site.json')), { key, device: phone ? 'phone' : 'desk' }); }
+    catch (e) { return send(res, 422, `<p style="font:14px system-ui;padding:24px">${String(e.message).replace(/</g, '&lt;')}</p>`, 'text/html; charset=utf-8'); }
+    return html ? send(res, 200, html, 'text/html; charset=utf-8') : fail(res, 404, 'not found');
   }
 
   return { serve, servePublic, publish, read };

@@ -19,6 +19,12 @@ const isPrivateIp = (ip) => {
   return blocked.check(ip, isIP(ip) === 6 ? 'ipv6' : 'ipv4');
 };
 
+// Local servers this process started itself (the template builder serves its copies to its own
+// browser): Chromium may reach these ports on 127.0.0.1, and nothing else private.
+const trusted = new Set();
+export const trustLocalPort = (port) => trusted.add(Number(port));
+const isTrusted = (host, port) => host === '127.0.0.1' && trusted.has(Number(port));
+
 const cache = new Map();
 /** True when every address the host resolves to is public. */
 export function isPublicHost(host) {
@@ -83,7 +89,7 @@ async function startProxy() {
     // Plain http: the request line carries the full address.
     let u;
     try { u = new URL(req.url); } catch { res.writeHead(400).end(); return; }
-    const ip = u.protocol === 'http:' && (await publicAddress(u.hostname));
+    const ip = u.protocol === 'http:' && (isTrusted(u.hostname, u.port) ? u.hostname : await publicAddress(u.hostname));
     if (!ip) { res.writeHead(403).end('blocked: not a public address'); return; }
     const headers = { ...req.headers, host: u.host };
     delete headers['proxy-connection'];

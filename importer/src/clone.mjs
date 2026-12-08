@@ -33,6 +33,9 @@ const host = bare(start.host);
 const out = path.resolve(flag('--out', path.join(here, '..', 'runs', host)), 'clone');
 const dist = path.join(out, 'dist');
 const maxPages = Number(flag('--max-pages', 120));
+// Only these pages (besides the home page), and links are left as they are: for the importer,
+// which makes the other pages from these (src/template/).
+const onlyPages = flag('--pages', null) ? flag('--pages').split(',').filter(Boolean) : null;
 const concurrency = Number(flag('--concurrency', 5));
 // Trying each page out (pressing what can be pressed) and how much of that one page may take.
 const interact = !args.includes('--no-interact');
@@ -708,7 +711,7 @@ async function worker() {
     try {
       const r = await copyWithin(key, whole);
       pages.push(r);
-      if (r.links) enqueue(r.links, r.url, r.names, r.orig);
+      if (r.links && !onlyPages) enqueue(r.links, r.url, r.names, r.orig);
       notePartial();
       console.log(`  [${pages.length}/${Math.min(queue.length, maxPages)}] ${r.error ? 'ERR ' + r.error : r.skipped ? 'skip ' + r.skipped : `${r.status} ${(r.bytes / 1024).toFixed(0)}k`} ${(((r.ms || 0)) / 1000).toFixed(1)}s ${key}`);
     } finally { active--; }
@@ -726,7 +729,8 @@ async function worker() {
   pages.push(first);
   // A home page that lives at another address (/home) is the same page: do not copy it twice.
   if (first.finalKey && first.finalKey !== '/') seen.add(first.finalKey);
-  enqueue(first.links, first.url, first.names, first.orig);
+  if (onlyPages) for (const p of onlyPages) { const k = pageKey(new URL(p, start).href); if (k && !seen.has(k)) { seen.add(k); queue.push(k); urlOf.set(k, new URL(p, start).href); } }
+  else enqueue(first.links, first.url, first.names, first.orig);
   notePartial();
   console.log(`  [1/${Math.min(queue.length, maxPages)}] ${first.status} ${(first.bytes / 1024).toFixed(0)}k ${(first.ms / 1000).toFixed(1)}s /`);
 }
@@ -746,7 +750,7 @@ await Promise.race([browser.close(), new Promise((r) => setTimeout(r, 3000))]);
 }
 // A link to a page that was not copied (a shop cart, a login, a page past the limit, one that
 // failed) goes to the original site rather than nowhere.
-{
+if (!onlyPages) {
   const have = new Set(pages.filter((p) => p.bytes).flatMap((p) => [p.key, p.finalKey].filter(Boolean)));
   const walk = async (d) => {
     for (const e of await readdir(d, { withFileTypes: true })) {

@@ -38,6 +38,7 @@ import { access, mkdir, readFile, readdir, writeFile, stat } from 'node:fs/promi
 import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pageFile } from './template/render.mjs';
 import { storageFor } from './storage.mjs';
 import { isPublicHost } from './netguard.mjs';
 import { sitesFor } from './sites.mjs';
@@ -114,7 +115,7 @@ function pump() {
 
 // The importer prints "✓ <step>  12.3s" as each step ends; the step under way
 // is the next one in this list.
-const STEPS = ['read every page', 'sort into projects and pages', 'measure the design', 'convert to Portable', 'draw the preview'];
+const STEPS = ['read every page', 'sort into projects and pages', 'measure the design', 'convert to Portable', 'copy their site', 'draw the preview'];
 // An import is a tree of processes (importer, crawler, Chromium). Each runs in
 // its own process group so stopping it stops all of them.
 function stopTree(child) {
@@ -260,8 +261,12 @@ createServer(async (req, res) => {
       if (!id || jobs.get(id)?.status !== 'done') return fail(res, 404, 'not found');
       // The pages link each other and their pictures (../media/) relatively.
       const site = path.join(dirOf(id), 'portable');
-      const area = { look: 'look', media: 'media' }[parts[2]];
-      const f = area && parts.length >= 4 && within(path.join(site, area), parts.slice(3).join('/'));
+      let area = { look: 'look', media: 'media' }[parts[2]];
+      let rel = parts.slice(3).join('/') + (u.pathname.endsWith('/') && parts.length > 3 ? '/' : '');
+      // A copied site (template/) links its pictures as look/media/ and its pages as folders, with phone pages beside them.
+      if (area === 'look' && parts[3] === 'media') { area = 'media'; rel = parts.slice(4).join('/'); }
+      else if (area === 'look') rel = await pageFile(path.join(site, 'look'), rel, req.headers['user-agent']);
+      const f = area && rel && within(path.join(site, area), rel);
       return f ? sendFile(res, f) : fail(res, 404, 'not found');
     }
     if (parts[0] === 's') return sites.servePublic(req, res, parts);
