@@ -572,6 +572,8 @@ if (main) {
     const { buildTemplates } = await import('./template/build.mjs');
     try { return await buildTemplates(run); }
     catch (e) { console.log(`  copy failed: ${e.message}; using the rebuild`); return null; }
+    // The check draws pages in a shared browser; left open, it keeps the import from ever exiting.
+    finally { await (await import('./template/render.mjs')).closeBrowser(); }
   });
   // The site as the artist will get it, for them to check before going on.
   await step('draw the preview', async () => {
