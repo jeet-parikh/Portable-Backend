@@ -421,6 +421,33 @@ export function fill(plan) {
     let prev = null;
     const recorded = new Map(P.positioned?.ids || []);
     const drawnH = new Map(items.map((i) => [i, recorded.get(i.dataset.ptItem) || i.getBoundingClientRect().height]));
+    // A slideshow: the items sit on top of each other (or aren't drawn), and which one shows is in
+    // each item's own class and style. That belongs to the place, not the work: the n-th item now
+    // takes the n-th one's, so one still shows and the rest stay hidden behind it.
+    const r0 = first.getBoundingClientRect();
+    const stacked = items.length >= 2 && items.every((i) => { const r = i.getBoundingClientRect(); return !r.width || !r.height || (Math.abs(r.left - r0.left) < 2 && Math.abs(r.top - r0.top) < 2); });
+    // Likewise items that each say where they sit (a Wix grid naming each one's cell, a carousel
+    // shifting each slide along): the n-th item takes the n-th place, and ones past the end the
+    // places after it, in the same steps.
+    const styleOf = (i) => i.getAttribute('style') || '';
+    const placed = !stacked && !P.positioned && items.length >= 2 && items.every((i) => /grid-(row|column|area)\s*:|translate|(^|;)\s*(left|top)\s*:/.test(styleOf(i)));
+    const gcols = placed ? Math.max(...items.map((i) => +(/grid-column\s*:\s*(\d+)/.exec(styleOf(i)) || [0, 0])[1])) : 0;
+    const slot = stacked ? items.map((i) => [i.getAttribute('class'), i.getAttribute('style')])
+      : placed ? items.map((i) => [undefined, i.getAttribute('style')]) : null;
+    const slotAt = (n) => {
+      if (!placed || n < slot.length) return slot[Math.min(n, slot.length - 1)];
+      const last = slot[slot.length - 1][1];
+      if (gcols) {
+        const r = Math.floor(n / gcols), c = n % gcols;
+        return [undefined, last.replace(/(grid-row\s*:\s*)\d+/, `$1${r + 1}`).replace(/(grid-column\s*:\s*)\d+/, `$1${c + 1}`)
+          .replace(/(--rowNum\s*:\s*)\d+/, `$1${r}`).replace(/(--colNum\s*:\s*)\d+/, `$1${c}`)];
+      }
+      // Each number goes on by the step between the last two.
+      const num = /-?\d+(\.\d+)?/g, k = n - slot.length + 1;
+      const a = (slot[slot.length - 2][1].match(num) || []).map(Number);
+      let j = 0;
+      return [undefined, last.replace(num, (x) => { const d = +x - (a[j++] ?? +x); return String(Math.round((+x + d * k) * 100) / 100); })];
+    };
     // Pictures we couldn't tie to a work (the import missed them) keep their place after the
     // work before them that is still shown.
     // On a page made for another project, they belong to the other project: they go.
@@ -446,6 +473,11 @@ export function fill(plan) {
       if (fresh) { el = cloneDeep(tmpl); stats.made++; } else stats.kept++;
       el.setAttribute('data-pt-key', key);
       dress(el, e, key, fresh);
+      if (slot && !inline) {
+        const [c, st] = slotAt(parent.querySelectorAll(':scope > [data-pt-item]').length);
+        if (c !== undefined) c == null ? el.removeAttribute('class') : el.setAttribute('class', c);
+        st == null ? el.removeAttribute('style') : el.setAttribute('style', st);
+      }
       if (!inline) parent.insertBefore(el, anchor);
       else if (fresh) parent.insertBefore(el, prev ? prev.nextSibling : anchor);
       prev = el;
