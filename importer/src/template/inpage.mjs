@@ -178,6 +178,16 @@ export function annotate({ keys, srcKey, layouts = {}, page = {} }) {
       if (norm(raw) !== v && at >= 0) e.setAttribute('data-pt-wrap', raw.slice(0, at) + '{}' + raw.slice(at + v.length));
     }
   }
+  // The browser tab's title names the page ("Follies — Andy Cherewick"): it follows too.
+  const tt = document.querySelector('head > title');
+  const tf = page.fields?.['project.title'] != null ? 'project.title' : page.fields?.['page.title'] != null ? 'page.title' : null;
+  const tv = tf && norm(page.fields[tf]);
+  if (tt && tv) {
+    // (the whole name between separators: "Murals + Paintings" isn't the page "Murals")
+    const raw = tt.textContent, at = raw.toLowerCase().indexOf(tv);
+    const edge = (x) => !x.trim() || /^\s*[|\-—–·:•]/.test(x) || /[|\-—–·:•]\s*$/.test(x);
+    if (at >= 0 && edge(raw.slice(0, at)) && edge(raw.slice(at + tv.length))) { tt.setAttribute('data-pt-field', tf); tt.setAttribute('data-pt-wrap', raw.slice(0, at) + '{}' + raw.slice(at + tv.length)); }
+  }
   // Menu links to projects follow the data: renamed, hidden, new.
   const pathIs = (u) => decodeURIComponent(new URL(u, location.href).pathname).replace(/\/index\.html?$/i, '').replace(/\/+$/, '') || '/';
   const self = page.self || pathIs(location.href);
@@ -186,11 +196,20 @@ export function annotate({ keys, srcKey, layouts = {}, page = {} }) {
     const href = a.getAttribute('href');
     if (inItem(a) || href.startsWith('#')) continue; // "skip to content" and other links within the page
     let p; try { if (!hosts.has(new URL(href, location.href).host.replace(/^www\./, ''))) continue; p = pathIs(href); } catch { continue; }
-    // A menu entry names the project ("Enter" or "See more" linking there isn't one, and keeps its words).
-    const named = (page.navTitles?.[page.nav?.[p]] || '') === a.textContent.replace(/\s+/g, ' ').trim().toLowerCase();
+    // A menu entry names the project ("Enter" or "See more" linking there isn't one, and keeps its words);
+    // the name may come with a mark ("— Follies", "01 Follies"): the words that are the name are marked.
+    const title = page.navTitles?.[page.nav?.[p]] || '';
+    const named = !!title && [...a.querySelectorAll('*'), a].some((el) => {
+      const t = [...el.childNodes].find((n) => n.nodeType === 3 && norm(n.data) === title);
+      if (!t) return false;
+      if (el.childNodes.length === 1) el.setAttribute('data-pt-label', '');
+      else { const sp = document.createElement('span'); sp.setAttribute('data-pt-label', ''); t.replaceWith(sp); sp.append(t); }
+      return true;
+    });
     if (p !== self && page.nav?.[p] && named) a.setAttribute('data-pt-nav', page.nav[p]);
     // This page's own entry: on a page made from this one, the new project's entry takes its highlight.
-    if (p === self && page.nav?.[p]) a.setAttribute('data-pt-self', '');
+    // (named: renamed with the project, like the others)
+    if (p === self && page.nav?.[p]) a.setAttribute('data-pt-self', named ? page.nav[p] : '');
   }
   // A project page's own words (not on any other page, not a field, item or menu): a page made
   // from this one for another project leaves them out.
@@ -486,11 +505,11 @@ export function fill(plan) {
     for (let i = 0; i < 2 && e.parentElement && e.parentElement !== document.body && e.parentElement.querySelectorAll('a').length === 1 && !/^(NAV|HEADER|UL|OL)$/.test(e.parentElement.tagName); i++) e = e.parentElement;
     return e;
   };
-  for (const a of navs) {
-    const it = pg.nav?.[a.getAttribute('data-pt-nav')];
+  for (const a of [...navs, ...document.querySelectorAll('a[data-pt-self]')]) {
+    const it = pg.nav?.[a.getAttribute('data-pt-nav') || a.getAttribute('data-pt-self')];
     if (!it) continue;
     if (it.hidden) { entry(a).remove(); continue; }
-    const leaf = [a, ...a.querySelectorAll('*')].filter((x) => x.children.length === 0 && x.textContent.trim()).pop();
+    const leaf = a.querySelector('[data-pt-label]') || (a.hasAttribute('data-pt-label') ? a : null) || [a, ...a.querySelectorAll('*')].filter((x) => x.children.length === 0 && x.textContent.trim()).pop();
     if (leaf && it.title && n(leaf.textContent) !== n(it.title)) leaf.textContent = it.title;
   }
   // New projects join the menu after the last project link there, looking the same.
@@ -529,7 +548,7 @@ export function fill(plan) {
         const a = c.matches('a') ? c : c.querySelector('a');
         a.setAttribute('href', it.href);
         a.setAttribute('data-pt-nav', it.key);
-        const leaf = [a, ...a.querySelectorAll('*')].filter((x) => x.children.length === 0 && x.textContent.trim()).pop();
+        const leaf = a.querySelector('[data-pt-label]') || (a.hasAttribute('data-pt-label') ? a : null) || [a, ...a.querySelectorAll('*')].filter((x) => x.children.length === 0 && x.textContent.trim()).pop();
         if (leaf) leaf.textContent = it.title;
         after.after(c);
         after = c;
