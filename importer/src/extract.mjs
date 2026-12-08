@@ -667,7 +667,7 @@ const BATCH_SCHEMA = {
 
 async function model() {
   const inputs = (await readdir(extractDir)).filter((f) => f.endsWith('.input.md')).sort();
-  let cost = 0;
+  let cost = 0, failed = 0, firstError = null;
   const queue = [...inputs];
   await Promise.all(Array.from({ length: 4 }, async () => {
     while (queue.length) {
@@ -688,10 +688,15 @@ async function model() {
         cost += costUsd;
         await writeFile(out, JSON.stringify(data, null, 1));
         console.log(`model: ${f} done`);
-      } catch (e) { console.log(`model: ${f} failed (${String(e.message).slice(0, 80)}); draft kept for it`); }
+      } catch (e) {
+        failed++; firstError ||= String(e.message).slice(0, 160);
+        console.log(`model: ${f} failed (${String(e.message).slice(0, 80)}); draft kept for it`);
+      }
     }
   }));
   console.log(`model: ${inputs.length} inputs, $${cost.toFixed(2)}`);
+  // For the import's log: this stage's own output isn't shown there.
+  await writeFile(path.join(extractDir, 'model-status.json'), JSON.stringify({ calls: inputs.length, failed, firstError }));
 }
 
 // ---------- assemble ----------

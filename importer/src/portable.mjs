@@ -550,6 +550,13 @@ if (main) {
       // A model that cannot be reached leaves the layout-only draft in place.
       try { node('extract.mjs', run, '--stage', 'model'); }
       catch { useModel = false; console.log('  model unavailable: kept the layout-only structure'); }
+      // Calls that failed one by one (a bad key, an outage) leave their pages to the draft: say so.
+      const ms = await readJson(path.join(run, 'extract', 'model-status.json')).catch(() => null);
+      if (ms?.failed) {
+        const msg = `model failed for ${ms.failed} of ${ms.calls} calls (${ms.firstError}); those pages kept the layout-only structure`;
+        console.log(`  ${msg}`);
+        if (ms.failed === ms.calls) { useModel = false; console.error(`import ${url}: ${msg}`); }
+      }
     }
     node('extract.mjs', run, '--stage', 'assemble', '--media', 'remote');
   });
