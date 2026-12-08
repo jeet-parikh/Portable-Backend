@@ -18,8 +18,8 @@ COPY src ./src
 
 # Imports are kept on the volume mounted at /data (see fly.toml). A fresh volume
 # is owned by root, so the container starts as root only to hand /data to
-# pwuser, then runs the service (and every browser it starts) as pwuser.
+# pwuser (once: later starts find it theirs), then runs the service (and every browser it starts) as pwuser.
 RUN mkdir -p /data
 EXPOSE 8080
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["sh", "-c", "chown -R pwuser:pwuser /data && exec setpriv --reuid=pwuser --regid=pwuser --init-groups node src/service.mjs"]
+CMD ["sh", "-c", "[ \"$(stat -c %U /data)\" = pwuser ] || chown -R pwuser:pwuser /data; exec setpriv --reuid=pwuser --regid=pwuser --init-groups node src/service.mjs"]
