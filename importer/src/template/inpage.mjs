@@ -579,10 +579,16 @@ export function fill(plan) {
         if (prev.parentNode === last.parentNode) for (let x = prev.nextSibling; x && x !== last; x = x.nextSibling) sep.push(x);
         if (sep.length <= 4 && !sep.some((x) => x.nodeType === 1 && (x.matches('a') || x.querySelector('a')))) before = sep;
       }
+      // Copied from the page's own entry (the only project in the menu): what only it has, among
+      // the menu's entries, says "you are here" whatever it's called.
+      const selfModel = !!model.querySelector?.('a[data-pt-self]') || model.matches?.('a[data-pt-self]');
+      const peerCls = new Set();
+      if (selfModel) for (const sib of model.parentNode.children) if (sib !== model && sib.querySelector?.('a, [href]')) for (const x of [sib, ...sib.querySelectorAll('*')]) for (const k of x.classList) peerCls.add(k);
       for (const it of pg.navNew) {
         for (const s of before) { const k = s.cloneNode(true); after.after(k); after = k; }
         const c = model.cloneNode(true);
         plain(c);
+        if (selfModel && peerCls.size) for (const x of [c, ...c.querySelectorAll('*')]) for (const k of [...x.classList]) if (!peerCls.has(k)) x.classList.remove(k);
         const a = c.matches('a') ? c : c.querySelector('a');
         a.setAttribute('href', it.href);
         a.setAttribute('data-pt-nav', it.key);
