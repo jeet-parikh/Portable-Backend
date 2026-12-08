@@ -62,30 +62,57 @@ export function planPage({ lists, site, known, page, as = null, have = null }) {
   const works = byId(site.works), projects = byId(site.projects);
   const shownWorks = (p) => p.works.filter((id) => works.get(id) && !works.get(id).hidden);
   const plan = {};
-  for (const list of lists) {
-    let own = list.items.map((i) => i.key).filter(Boolean);
-    if (!own.length) continue;
+  // Which collection each list shows part of: a project's works ("work:<project>") or the home page's
+  // projects ("home"). One collection is often split over several lists (columns, rows), so whether
+  // the lists mirror it is judged on all of them together.
+  const home = site.home.filter((id) => projects.has(id));
+  const info = lists.map((list) => {
+    const own = list.items.map((i) => i.key).filter(Boolean);
+    if (!own.length) return null;
     const ids = own.map((k) => k.split(':')[1]);
-    const kind = own[0].split(':')[0];
-    // The page's own order stands. Things added since join after whatever comes before them in the
-    // collection the list mirrors (a project's works, or the home page's projects).
-    let coll = null;
-    if (kind === 'work') {
+    if (own[0].startsWith('work:')) {
       const proj = site.projects.find((p) => ids.filter((id) => p.works.includes(id)).length >= ids.length * 0.6);
-      // This page made from another project's page: its list of that project's works shows this project instead.
-      if (as && proj && proj.id === page.id) { coll = as.works.map((id) => `work:${id}`); own = []; }
-      // Only a list that shows most of the project mirrors it; a few picked works stay as picked.
-      else if (proj && ids.length >= shownWorks(proj).length * 0.5) coll = proj.works.map((id) => `work:${id}`);
-    } else {
-      const home = site.home.filter((id) => projects.has(id));
-      if (ids.filter((id) => home.includes(id)).length >= home.length * 0.6) coll = home.map((id) => `project:${id}`);
+      return { list, own, ids, group: proj ? `work:${proj.id}` : null, proj };
     }
-    const order = [...own];
-    for (const [n, k] of (coll || []).entries()) {
-      if (order.includes(k) || (knownSet.has(k) && !(as && !own.length))) continue;
-      const before = coll.slice(0, n).reverse().find((x) => order.includes(x));
+    return { list, own, ids, group: ids.filter((id) => home.includes(id)).length >= ids.length * 0.6 ? 'home' : null };
+  }).filter(Boolean);
+  const groups = new Map();
+  for (const x of info) if (x.group) { if (!groups.has(x.group)) groups.set(x.group, []); groups.get(x.group).push(x); }
+  const orders = new Map(info.map((x) => [x, [...x.own]]));
+  const replaced = new Set(); // lists showing another project than the one they were made from
+  for (const [g, xs] of groups) {
+    const ids = new Set(xs.flatMap((x) => x.ids));
+    const proj = xs[0].proj;
+    // This page made from another project's page: its lists of that project's works show this
+    // project's instead, shared out over them in the sizes they had.
+    if (proj && as && proj.id === page.id) {
+      const want = as.works.map((id) => `work:${id}`), total = xs.reduce((s, x) => s + x.own.length, 0);
+      let at = 0;
+      xs.forEach((x, i) => {
+        const n = i === xs.length - 1 ? want.length - at : Math.round(want.length * x.own.length / total);
+        orders.set(x, want.slice(at, at + n)); at += n;
+        replaced.add(x);
+      });
+      continue;
+    }
+    // Only lists that show most of the collection mirror it; a few picked works stay as picked.
+    const coll = proj ? proj.works.map((id) => `work:${id}`) : home.map((id) => `project:${id}`);
+    const size = proj ? shownWorks(proj).length : home.length;
+    if (ids.size < size * (proj ? 0.5 : 0.6)) continue;
+    // The page's own order stands. Things added since join after whatever comes before them in the
+    // collection, in the list that has that; at the very start, in the first list.
+    for (const [n, k] of coll.entries()) {
+      if (xs.some((x) => orders.get(x).includes(k)) || knownSet.has(k)) continue;
+      const before = coll.slice(0, n).reverse().find((y) => xs.some((x) => orders.get(x).includes(y)));
+      const x = before ? xs.find((x) => orders.get(x).includes(before)) : xs[0];
+      const order = orders.get(x);
       order.splice(before ? order.indexOf(before) + 1 : 0, 0, k);
     }
+  }
+  for (const x of info) {
+    const { list } = x;
+    const own = replaced.has(x) ? [] : x.own;
+    const order = orders.get(x);
     const entities = {};
     for (const key of order) {
       const [k, id] = key.split(':');
