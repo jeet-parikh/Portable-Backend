@@ -364,7 +364,7 @@ export function fill(plan) {
     const byKey = new Map(items.filter((i) => i.dataset.ptKey).map((i) => [i.dataset.ptKey, i]));
     const tmpl = items.find((i) => i.dataset.ptKey) || items[0];
     const first = items[0];
-    // Items with text between them (pictures in a written page): leave each where it is,
+    // Items with text between them (pictures in a written page): leave the text where it is,
     // drop hidden ones, and put new ones after the one before them. Otherwise rebuild the run.
     const nodes = [...parent.childNodes];
     const span = nodes.slice(nodes.indexOf(first), nodes.indexOf(items[items.length - 1]) + 1);
@@ -381,8 +381,16 @@ export function fill(plan) {
     if (P.replaced) for (const i of items) if (!i.dataset.ptKey) { i.remove(); stats.dropped++; }
     if (!P.replaced) { let pred = null; for (const it of items) { if (it.dataset.ptKey) { if (P.order.includes(it.dataset.ptKey)) pred = it.dataset.ptKey; } else { if (!pinnedAfter.has(pred)) pinnedAfter.set(pred, []); pinnedAfter.get(pred).push(it); } } }
     const pin = (k) => { if (inline) return; for (const it of pinnedAfter.get(k) || []) { parent.insertBefore(it, anchor); prev = it; } };
-    if (inline) { for (const i of items) if (i.dataset.ptKey && !P.order.includes(i.dataset.ptKey)) i.remove(); }
-    else for (const i of items) i.remove();
+    if (inline) {
+      for (const i of items) if (i.dataset.ptKey && !P.order.includes(i.dataset.ptKey)) i.remove();
+      // Reordered: the text stays where it is, the pictures take each other's places.
+      const kept = items.filter((i) => i.dataset.ptKey && P.order.includes(i.dataset.ptKey) && byKey.get(i.dataset.ptKey) === i);
+      const want = [...new Set(P.order)].filter((k) => kept.some((i) => i.dataset.ptKey === k));
+      if (kept.some((i, n) => i.dataset.ptKey !== want[n])) {
+        const slots = kept.map((i) => { const c = document.createComment('pt'); i.replaceWith(c); return c; });
+        want.forEach((k, n) => slots[n].replaceWith(byKey.get(k)));
+      }
+    } else for (const i of items) i.remove();
     pin(null);
     for (const key of P.order) {
       const e = P.entities[key];
@@ -556,10 +564,13 @@ export function fill(plan) {
 export function readLists() {
   const roots = [document];
   for (let i = 0; i < roots.length; i++) for (const el of roots[i].querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
+  // (at: where the list's first item comes in the page; one list may wrap others)
+  const all = roots.flatMap((r) => [...r.querySelectorAll('[data-pt-item]')]);
   return roots.flatMap((r) => [...r.querySelectorAll('[data-pt-list]')]).map((parent) => {
     let layout = null;
     try { layout = JSON.parse(parent.getAttribute('data-pt-layout') || 'null'); } catch {}
-    return { id: parent.getAttribute('data-pt-list'), layout, items: [...parent.children].filter((c) => c.hasAttribute('data-pt-item')).map((c) => ({ id: c.getAttribute('data-pt-item'), key: c.getAttribute('data-pt-key') || null })) };
+    const items = [...parent.children].filter((c) => c.hasAttribute('data-pt-item'));
+    return { id: parent.getAttribute('data-pt-list'), layout, at: items.length ? all.indexOf(items[0]) : -1, items: items.map((c) => ({ id: c.getAttribute('data-pt-item'), key: c.getAttribute('data-pt-key') || null })) };
   });
 }
 

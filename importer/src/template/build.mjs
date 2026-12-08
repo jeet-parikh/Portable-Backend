@@ -200,7 +200,9 @@ export async function buildTemplates(run, { log = console.log } = {}) {
   const homeAt = (p) => { const i = site.home.indexOf(p.id); return i < 0 ? Infinity : i; };
   const projectTemplate = pages.filter((p) => p.kind === 'project' && p.lists).sort((a, b) => !a.workLists - !b.workLists || a.lists - b.lists || homeAt(a) - homeAt(b))[0]?.key || null;
   const known = [...site.works.map((w) => `work:${w.id}`), ...site.projects.map((p) => `project:${p.id}`)];
-  const index = { url, madeAt: Date.now(), pages, projectTemplate, known, check: null };
+  // The orders as imported: once the artist reorders, the page follows theirs.
+  const orders = { home: site.home, ...Object.fromEntries(site.projects.map((p) => [p.id, p.works])) };
+  const index = { url, madeAt: Date.now(), pages, projectTemplate, known, orders, check: null };
   await writeFile(path.join(out, 'index.json'), JSON.stringify(index, null, 1));
 
   // 5. check: the home page, filled from the data as imported, against the original.

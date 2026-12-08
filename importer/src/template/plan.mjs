@@ -54,7 +54,7 @@ export function lookups(site) {
  *   as        for a project page made from another project's page: the project to show
  * Returns the plan fill() takes: {<listId>: {order, entities, positioned}, $page: {fields, nav, navNew}}.
  */
-export function planPage({ lists, site, known, page, as = null, have = null }) {
+export function planPage({ lists, site, known, orders: was = null, page, as = null, have = null }) {
   // Links go only to pages the site has (have: their paths); a project without one isn't linked.
   const linkable = (p) => !have || have.has(projectPath(p));
   const knownSet = new Set(known);
@@ -83,25 +83,37 @@ export function planPage({ lists, site, known, page, as = null, have = null }) {
   for (const x of info) if (x.group) { if (!groups.has(x.group)) groups.set(x.group, []); groups.get(x.group).push(x); }
   const orders = new Map(info.map((x) => [x, [...x.own]]));
   const replaced = new Set(); // lists showing another project than the one they were made from
+  // Keys poured into a collection's lists in turn, each up to the size it had, the rest in the last;
+  // in the order they come in the page.
+  const pour = (xs, want) => {
+    xs = [...xs].sort((a, b) => (a.list.at ?? 0) - (b.list.at ?? 0));
+    let at = 0; xs.forEach((x, i) => { const n = i === xs.length - 1 ? want.length - at : x.own.length; orders.set(x, want.slice(at, at + n)); at += n; });
+  };
   for (const [g, xs] of groups) {
     const ids = new Set(xs.flatMap((x) => x.ids));
     const proj = xs[0].proj;
     // This page made from another project's page: its lists of that project's works show this
-    // project's instead: the lists filled in turn, each up to the size it had, the rest in the last.
+    // project's instead.
     if (proj && as && proj.id === page.id) {
-      const want = as.works.filter((id) => works.get(id) && !works.get(id).hidden).map((id) => `work:${id}`);
-      let at = 0;
-      xs.forEach((x, i) => {
-        const n = i === xs.length - 1 ? want.length - at : x.own.length;
-        orders.set(x, want.slice(at, at + n)); at += n;
-        replaced.add(x);
-      });
+      pour(xs, as.works.filter((id) => works.get(id) && !works.get(id).hidden).map((id) => `work:${id}`));
+      for (const x of xs) replaced.add(x);
       continue;
     }
-    // Only lists that show most of the collection mirror it; a few picked works stay as picked.
+    // Only lists that show most of the collection mirror it.
     const coll = proj ? proj.works.map((id) => `work:${id}`) : home.map((id) => `project:${id}`);
     const size = proj ? shownWorks(proj).length : home.length;
-    if (ids.size < size * (proj ? 0.5 : 0.6)) continue;
+    // Reordered in the studio (the order differs from the one imported): the lists follow it.
+    const then = was?.[proj ? proj.id : 'home']?.map((id) => `${proj ? 'work' : 'project'}:${id}`);
+    const reordered = then && JSON.stringify(coll.filter((k) => then.includes(k))) !== JSON.stringify(then.filter((k) => coll.includes(k)));
+    if (ids.size < size * (proj ? 0.5 : 0.6)) {
+      // A few picked ones stay as picked, in the new order.
+      if (reordered) for (const x of xs) orders.set(x, [...x.own].sort((a, b) => coll.indexOf(a) - coll.indexOf(b)));
+      continue;
+    }
+    if (reordered) {
+      pour(xs, coll.filter((k) => xs.some((x) => x.own.includes(k)) || !knownSet.has(k)));
+      continue;
+    }
     // The page's own order stands. Things added since join after whatever comes before them in the
     // collection, in the list that has that; at the very start, in the first list.
     for (const [n, k] of coll.entries()) {
