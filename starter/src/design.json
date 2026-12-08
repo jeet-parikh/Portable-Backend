@@ -1,7 +1,0 @@
-{
-  "nav": { "placement": "top", "align": "split", "style": "plain" },
-  "logo": null,
-  "grid": { "kind": "even", "caption": "below" },
-  "work": { "text": "above", "align": "center" },
-  "intro": "plain"
-}

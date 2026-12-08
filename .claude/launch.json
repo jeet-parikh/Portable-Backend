@@ -39,6 +39,20 @@
         "app/server.mjs"
       ],
       "port": 4500
+    },
+    {
+      "name": "portable-web",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "/Users/jeetparikh/portable-web/web",
+        "run",
+        "dev",
+        "--",
+        "--host",
+        "127.0.0.1"
+      ],
+      "port": 5173
     }
   ]
 }

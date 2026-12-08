@@ -3,15 +3,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "import": "node src/import.mjs",
-    "crawl": "node src/crawl.mjs",
-    "extract": "node src/extract.mjs",
-    "rebuild": "node src/rebuild.mjs",
-    "compare": "node src/compare.mjs",
-    "theme": "node src/theme.mjs",
-    "deploy": "node src/deploy.mjs"
+    "import": "node src/portable.mjs",
+    "copy": "node src/clone.mjs",
+    "check": "node src/clone-deadcheck.mjs",
+    "bench": "node src/clone-bench.mjs",
+    "audit": "node src/clone-audit.mjs",
+    "interact": "node src/clone-interact.mjs"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.17.0",
     "playwright": "^1.65.2",
     "sharp": "^0.35.6"
   }
