@@ -69,11 +69,14 @@ export function planPage({ lists, site, known, page, as = null, have = null }) {
   const info = lists.map((list) => {
     const own = list.items.map((i) => i.key).filter(Boolean);
     if (!own.length) return null;
-    const ids = own.map((k) => k.split(':')[1]);
-    if (own[0].startsWith('work:')) {
+    // Mostly works: a picture also used as another project's cover may carry that project's key.
+    const wk = own.filter((k) => k.startsWith('work:'));
+    if (wk.length * 2 >= own.length) {
+      const ids = wk.map((k) => k.split(':')[1]);
       const proj = site.projects.find((p) => ids.filter((id) => p.works.includes(id)).length >= ids.length * 0.6);
       return { list, own, ids, group: proj ? `work:${proj.id}` : null, proj };
     }
+    const ids = own.map((k) => k.split(':')[1]);
     return { list, own, ids, group: ids.filter((id) => home.includes(id)).length >= ids.length * 0.6 ? 'home' : null };
   }).filter(Boolean);
   const groups = new Map();
@@ -134,7 +137,7 @@ export function planPage({ lists, site, known, page, as = null, have = null }) {
       const keyOfItem = new Map(list.items.map((i) => [i.id, i.key]));
       for (const [itemId, h] of list.layout.ids || []) if (keyOfItem.get(itemId)) positioned.heights[keyOfItem.get(itemId)] = h;
     }
-    plan[list.id] = { order: order.filter((k) => entities[k]), entities, positioned };
+    plan[list.id] = { order: order.filter((k) => entities[k]), entities, positioned, ...(replaced.has(x) ? { replaced: true } : {}) };
   }
   // The page's own fields.
   const fields = {};

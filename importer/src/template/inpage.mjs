@@ -81,7 +81,7 @@ export function detect() {
       it.setAttribute('data-pt-item', `${listId}-${i}`);
       const parts = partsOf.get(it) || [];
       for (const p of parts) p.setAttribute('data-pt-part', `${listId}-${i}`);
-      const imgs = [...it.querySelectorAll('img'), ...(it.shadowRoot ? it.shadowRoot.querySelectorAll('img') : [])];
+      const imgs = [...(it.tagName === 'IMG' ? [it] : []), ...it.querySelectorAll('img'), ...(it.shadowRoot ? it.shadowRoot.querySelectorAll('img') : [])];
       const srcs = imgs.flatMap((im) => [im.getAttribute('src'), ...['data-src', 'data-lazy', 'data-original', 'data-url', 'data-image'].map((a) => im.getAttribute(a)), ...[im.getAttribute('srcset'), im.getAttribute('data-srcset')].filter(Boolean).join(', ').split(/,\s+/).map((s) => s.trim().split(/\s+/)[0])]).filter(Boolean);
       for (const el of [it, ...it.querySelectorAll('*')]) { const bg = getComputedStyle(el).backgroundImage; const m = bg && bg.match(/url\("?([^")]+)"?\)/); if (m) srcs.push(m[1]); }
       const links = [it.closest('a'), it.hasAttribute('href') ? it : null, ...it.querySelectorAll('a[href], [data-pt-link]')].filter(Boolean).map((a) => a.getAttribute('href')).filter(Boolean);
@@ -113,6 +113,14 @@ export function detect() {
     out.push({ id: listId, layout, sig: L.sig, items: info, rect: { y: Math.round(r.top + scrollY), h: Math.round(r.height), w: Math.round(r.width) } });
   }
   return out;
+}
+
+// In the page: its words, one per text node, as annotate() compares them.
+export function textsOf() {
+  const out = new Set();
+  const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let t = w.nextNode(); t; t = w.nextNode()) { const s = t.data.replace(/\s+/g, ' ').trim().toLowerCase(); if (s.length >= 2) out.add(s); }
+  return [...out];
 }
 
 // In the page: write down which item is which, and which texts are which field.
@@ -183,6 +191,24 @@ export function annotate({ keys, srcKey, layouts = {}, page = {} }) {
     if (p !== self && page.nav?.[p] && named) a.setAttribute('data-pt-nav', page.nav[p]);
     // This page's own entry: on a page made from this one, the new project's entry takes its highlight.
     if (p === self && page.nav?.[p]) a.setAttribute('data-pt-self', '');
+  }
+  // A project page's own words (not on any other page, not a field, item or menu): a page made
+  // from this one for another project leaves them out.
+  if (page.shared) {
+    const shared = new Set(page.shared);
+    const KEEP = '[data-pt-item],[data-pt-part],[data-pt-field],[data-pt-text],nav,header,footer,[role="navigation"],a[data-pt-nav],a[data-pt-self],button,label,script,style,noscript,template,title';
+    const MARKED = '[data-pt-item],[data-pt-part],[data-pt-field],[data-pt-text],[data-pt-list],[data-pt-nav],[data-pt-self],img,picture,video,iframe,button,form,input';
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const own = new Set();
+    for (let t = w.nextNode(); t; t = w.nextNode()) {
+      const s = norm(t.data);
+      if (s.length < 2 || shared.has(s)) continue;
+      const el = t.parentElement;
+      if (!el || el.closest(KEEP)) continue;
+      const block = el.closest('p,h1,h2,h3,h4,h5,h6,li,figcaption,blockquote,dd,dt,td') || el;
+      own.add(block.closest(KEEP) || block.querySelector(MARKED) ? el : block);
+    }
+    for (const el of own) if (!el.closest(KEEP) && !el.querySelector(MARKED)) el.setAttribute('data-pt-own', '');
   }
   // Things a site reveals with a scroll animation start hidden; the copy has no such script, so show them.
   const reveal = document.createElement('style');
@@ -265,8 +291,10 @@ export function fill(plan) {
     let n = 0, last = null;
     // Pictures we couldn't tie to a work (the import missed them) stay, and move along with
     // the work before them.
+    // On a page made for another project, they belong to the other project: they go.
     const pinnedAfter = new Map();
-    { let pred = null; for (const it of items) { if (!it.isConnected) continue; if (it.dataset.ptKey) pred = it.dataset.ptKey; else { if (!pinnedAfter.has(pred)) pinnedAfter.set(pred, []); pinnedAfter.get(pred).push(it); } } }
+    if (P.replaced) for (const i of items) if (!i.dataset.ptKey) { i.remove(); stats.dropped++; }
+    if (!P.replaced) { let pred = null; for (const it of items) { if (!it.isConnected) continue; if (it.dataset.ptKey) pred = it.dataset.ptKey; else { if (!pinnedAfter.has(pred)) pinnedAfter.set(pred, []); pinnedAfter.get(pred).push(it); } } }
     const pin = (k) => { for (const it of pinnedAfter.get(k) || []) { const parts = partsOf(it); groups.push({ it, parts, fresh: false }); last = parts.length ? parts[parts.length - 1] : it; } };
     pin(null);
     for (const key of P.order) {
@@ -348,8 +376,10 @@ export function fill(plan) {
     const drawnH = new Map(items.map((i) => [i, recorded.get(i.dataset.ptItem) || i.getBoundingClientRect().height]));
     // Pictures we couldn't tie to a work (the import missed them) keep their place after the
     // work before them that is still shown.
+    // On a page made for another project, they belong to the other project: they go.
     const pinnedAfter = new Map();
-    { let pred = null; for (const it of items) { if (it.dataset.ptKey) { if (P.order.includes(it.dataset.ptKey)) pred = it.dataset.ptKey; } else { if (!pinnedAfter.has(pred)) pinnedAfter.set(pred, []); pinnedAfter.get(pred).push(it); } } }
+    if (P.replaced) for (const i of items) if (!i.dataset.ptKey) { i.remove(); stats.dropped++; }
+    if (!P.replaced) { let pred = null; for (const it of items) { if (it.dataset.ptKey) { if (P.order.includes(it.dataset.ptKey)) pred = it.dataset.ptKey; } else { if (!pinnedAfter.has(pred)) pinnedAfter.set(pred, []); pinnedAfter.get(pred).push(it); } } }
     const pin = (k) => { if (inline) return; for (const it of pinnedAfter.get(k) || []) { parent.insertBefore(it, anchor); prev = it; } };
     if (inline) { for (const i of items) if (i.dataset.ptKey && !P.order.includes(i.dataset.ptKey)) i.remove(); }
     else for (const i of items) i.remove();
@@ -502,6 +532,7 @@ export function fill(plan) {
   // A page made from another project's page: the highlight (classes only that entry has) moves to
   // the shown project's entry.
   if (pg.as) {
+    for (const el of document.querySelectorAll('[data-pt-own]')) el.remove();
     for (const meA of document.querySelectorAll('a[data-pt-self]')) {
       const box = entry(meA).parentNode;
       const toA = box && [...box.querySelectorAll(`a[data-pt-nav="${pg.as}"]`)][0];

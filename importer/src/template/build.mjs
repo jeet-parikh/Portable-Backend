@@ -23,7 +23,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { slugify } from '../dom.mjs';
-import { detect, annotate } from './inpage.mjs';
+import { detect, annotate, textsOf } from './inpage.mjs';
 import { lookups, mediaKey, pathOf, sha, projectPath } from './plan.mjs';
 import { imageKey } from '../dom.mjs';
 import { renderPage, closeBrowser } from './render.mjs';
@@ -124,6 +124,18 @@ export async function buildTemplates(run, { log = console.log } = {}) {
   const browser = await chromium.launch();
   const pages = [];
   try {
+    // Each page's words, so a project page's own (its description, its show dates) can be told
+    // from what every page has (footer, contact line): a page made from it for another project
+    // drops its own.
+    const words = new Map();
+    for (const rec of copied) {
+      const ctx = await browser.newContext({ ...DEVICES.desk, javaScriptEnabled: false });
+      const page = await ctx.newPage();
+      await page.goto(base + '/' + localPath(rec.key), { waitUntil: 'load', timeout: 60000 }).catch(() => {});
+      words.set(rec.key, await page.evaluate(textsOf).catch(() => []));
+      await ctx.close();
+    }
+    const sharedWith = (key) => [...new Set([...words].filter(([k]) => k !== key).flatMap(([, t]) => t))];
     for (const rec of copied) {
       const key = rec.key;
       const proj = projectByPath.get(key);
@@ -157,7 +169,7 @@ export async function buildTemplates(run, { log = console.log } = {}) {
           fields['page.title'] = textPage.title;
           textPage.blocks.forEach((b, i) => { if (b.text) fields[`page.block.${i}`] = b.text; });
         }
-        let html = await page.evaluate(annotate, { keys: tie, srcKey, layouts, page: { fields, nav, navTitles, self: key, hosts } });
+        let html = await page.evaluate(annotate, { keys: tie, srcKey, layouts, page: { fields, nav, navTitles, self: key, hosts, shared: proj ? sharedWith(key) : null } });
         await ctx.close();
         // Every picture we have comes from our own copy, not the old host.
         html = html.replace(/(\s(?:src|data-src)=")([^"]+)"/g, (m, a, u) => {
@@ -171,6 +183,8 @@ export async function buildTemplates(run, { log = console.log } = {}) {
         entry.devices.push(dev);
         if (proj) entry.statementMarks = Math.max(entry.statementMarks, (html.match(/data-pt-field="project\.statement\.\d+"/g) || []).length);
         entry.lists = (entry.lists || 0) + lists.filter((L) => L.items.some((i) => tie[i.id])).length;
+        // Lists of works (not a page of projects, like a category page): what a new project's page needs.
+        entry.workLists = (entry.workLists || 0) + lists.filter((L) => { const ks = L.items.map((i) => tie[i.id]?.key).filter(Boolean); return ks.length && ks.filter((k) => k.startsWith('work:')).length * 2 >= ks.length; }).length;
       }
       pages.push(entry);
     }
@@ -180,11 +194,11 @@ export async function buildTemplates(run, { log = console.log } = {}) {
   }
   await cp(path.join(dist, '_portable'), path.join(out, 'shared', '_portable'), { recursive: true });
 
-  // A project page that new and uncopied projects are made from: the plainest copied one (fewest
+  // A project page that new and uncopied projects are made from: one showing works, the plainest (fewest
   // lists; a page scattering single pictures, like an archive, has many), then the earliest on the
   // home page, which is usually a regular body of work.
   const homeAt = (p) => { const i = site.home.indexOf(p.id); return i < 0 ? Infinity : i; };
-  const projectTemplate = pages.filter((p) => p.kind === 'project' && p.lists).sort((a, b) => a.lists - b.lists || homeAt(a) - homeAt(b))[0]?.key || null;
+  const projectTemplate = pages.filter((p) => p.kind === 'project' && p.lists).sort((a, b) => !a.workLists - !b.workLists || a.lists - b.lists || homeAt(a) - homeAt(b))[0]?.key || null;
   const known = [...site.works.map((w) => `work:${w.id}`), ...site.projects.map((p) => `project:${p.id}`)];
   const index = { url, madeAt: Date.now(), pages, projectTemplate, known, check: null };
   await writeFile(path.join(out, 'index.json'), JSON.stringify(index, null, 1));
