@@ -1024,7 +1024,9 @@ const BULK_CAP = 6;
 function familyOf(u) {
   const segs = decodeURI(new URL(u).pathname).split('/').filter(Boolean);
   if (segs.length < 2) return null;
-  // "/shop/p/item", "/blog/2020/5/1/post", "/product-page/item"
+  // "/shop/p/item", "/blog/2020/5/1/post", "/product-page/item"; Squarespace shops
+  // of any name keep their items under "/<shop>/p/<item>"
+  if (segs[1] === 'p' || /^(shop|store)-/i.test(segs[0])) return segs[0];
   const i = segs.slice(0, 2).findIndex((x) => BULK.test(x));
   return i >= 0 ? segs.slice(0, i + 1).join('/') : null;
 }
