@@ -1131,7 +1131,7 @@ async function main() {
     if (fast) pickSamples();
   }
   await Promise.all(Array.from({ length: concurrency }, worker));
-  await browser.close();
+  await Promise.race([browser.close(), new Promise((r) => setTimeout(r, 3000))]);
 
   // Map each resized image to its full-resolution original. Originals can be
   // 20 MB each, so they are fetched later, only for images the rebuild uses.
@@ -1181,4 +1181,5 @@ if (args.includes('--layout')) {
   await Promise.race([browser.close(), new Promise((r) => setTimeout(r, 3000))]);
   console.log(`layout: ${done.filter(Boolean).length}/${done.length} pages in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
   process.exit(0);
-} else main().catch((e) => { console.error(e); process.exit(1); });
+// Done is done: a page's leftover timer or open connection mustn't keep the import waiting.
+} else main().then(() => process.exit(0), (e) => { console.error(e); process.exit(1); });
