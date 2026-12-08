@@ -474,9 +474,16 @@ export function fill(plan) {
         else { el.style.left = cols[c] + 'px'; el.style.top = heights[c] + 'px'; }
         el.style.width = w + 'px';
         if (e && e.fresh && !uniform) {
-          // A new picture's shape: everything drawn at the old picture's height takes the new one.
+          // A new picture's shape: everything drawn at the height of the picture it was copied
+          // from (the item itself included) takes the new one's.
           const ih = h - P.positioned.extra;
-          for (const x of el.querySelectorAll('[style]')) if (Math.abs(parseFloat(x.style.height) - P.positioned.imgH) <= 2) x.style.height = ih + 'px';
+          const th = (P.positioned.heights[tmpl.dataset.ptKey] || drawnH.get(tmpl) || 0) - P.positioned.extra;
+          for (const x of [el, ...el.querySelectorAll('[style]')]) {
+            const hx = parseFloat(x.style.height);
+            if (!hx) continue;
+            if (Math.abs(hx - P.positioned.imgH) <= 2 || Math.abs(hx - th) <= 2) x.style.height = ih + 'px';
+            else if (Math.abs(hx - th - P.positioned.extra) <= 2) x.style.height = h + 'px';
+          }
         }
         heights[c] += h + gap;
       }
