@@ -562,8 +562,14 @@ async function prepare() {
     const navLike = new Set([...from].filter(([, v]) => pages.length >= 4 && v.length >= pages.length * 0.7).map(([k]) => k));
     await writeFile(path.join(extractDir, 'reach.json'), JSON.stringify({ menu: [...new Set([...menuIds, ...navLike])], home: [...homeLinkIds], homeMedia: pageContent(homeDom).media.map((m) => m.key) }));
     const real = pages.filter((p) => !p.synthetic);
+    // A page the home page shows by name without linking it (some sites link only a caption, or
+    // open their projects by script): its title, before the site's name, is one of the home page's texts.
+    const squash = (s) => String(s || '').toLowerCase().replace(/[’']/g, '').replace(/\s+/g, ' ').trim();
+    const homeTexts = new Set(homeDom.nodes.filter((n) => n.text && !n.hidden).map((n) => squash(n.text)));
+    const namedOnHome = (p) => { const t = squash(String(p.title || '').split(/\s+[—–|-]\s+/)[0]); return t.length >= 3 && homeTexts.has(t) && t !== squash(homeDom.title); };
     const line = (p) => {
       const src = [menuIds.has(p.id) || navLike.has(p.id) ? 'menu' : null, homeLinkIds.has(p.id) ? 'home page' : null, ...(from.get(p.id) || []).filter((x) => !navLike.has(p.id)).slice(0, 4)].filter(Boolean);
+      if (!src.length && namedOnHome(p)) src.push('not linked, but the home page shows its title');
       const words = p.texts.map((t) => t.text).join(' / ').replace(/\s+/g, ' ').slice(0, 180);
       return `- ${p.id} | ${decodeURI(new URL(p.url).pathname)} | title: ${JSON.stringify(p.title || '')}${p.heading ? ` | heading: ${JSON.stringify(p.heading)}` : ''} | ${p.media.filter((m) => m.kind === 'image').length} pictures${p.media.some((m) => m.kind !== 'image') ? `, ${p.media.filter((m) => m.kind !== 'image').length} videos` : ''} | linked from: ${src.length ? src.join(', ') : 'nothing (only in the sitemap)'} | words: ${JSON.stringify(words)}`;
     };
@@ -650,7 +656,7 @@ const PLAN_SCHEMA = {
         'services: selling something other than the artworks: courses, classes, workshops, tours, coaching, booking, commission request forms, design or web services for others, a podcast.',
         'legal: privacy, terms, imprint, shipping, returns. placeholder: builder template or demo content (lorem ipsum, "example project", "your title here"), an empty or test page. other: none of these.',
       ].join(' ') },
-      portfolio: { type: 'boolean', description: 'True when visitors reach this page from the menu (folders and dropdowns included), from the home page, or from a works index the menu leads to. False for pages nothing visible links to (only in the sitemap), old or hidden copies, and drafts.' },
+      portfolio: { type: 'boolean', description: 'True when visitors reach this page from the menu (folders and dropdowns included), from the home page, or from a works index the menu leads to, or when the home page shows its title. False for pages nothing visible links to (only in the sitemap), old or hidden copies, and drafts.' },
       duplicateOf: { type: 'string', description: 'When this page repeats another listed page (an older copy, "copy-of-…", "-1"/"-old" variants, the same artwork under a second address), that page\'s id; else empty.' },
     } } },
     notes: { type: 'string', description: 'Anything unclear, briefly.' },
