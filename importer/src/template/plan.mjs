@@ -54,13 +54,15 @@ export function lookups(site) {
  *   as        for a project page made from another project's page: the project to show
  * Returns the plan fill() takes: {<listId>: {order, entities, positioned}, $page: {fields, nav, navNew}}.
  */
-export function planPage({ lists, site, known, orders: was = null, page, as = null, have = null }) {
+export function planPage({ lists, site, known, orders: was = null, hiddenThen = null, page, as = null, have = null }) {
   // Links go only to pages the site has (have: their paths); a project without one isn't linked.
   const linkable = (p) => !have || have.has(projectPath(p));
   const knownSet = new Set(known);
   const byId = (arr) => new Map(arr.map((x) => [x.id, x]));
   const works = byId(site.works), projects = byId(site.projects);
   const shownWorks = (p) => p.works.filter((id) => works.get(id) && !works.get(id).hidden);
+  // A project's picture: its cover, unless the artist hid that work; then its first shown work.
+  const coverOf = (p) => (works.get(p.cover) && !works.get(p.cover).hidden ? works.get(p.cover) : works.get(shownWorks(p)[0])) || works.get(p.cover);
   const plan = {};
   // Which collection each list shows part of: a project's works ("work:<project>") or the home page's
   // projects ("home"). One collection is often split over several lists (columns, rows), so whether
@@ -135,7 +137,7 @@ export function planPage({ lists, site, known, orders: was = null, page, as = nu
       const [k, id] = key.split(':');
       const x = k === 'work' ? works.get(id) : projects.get(id);
       if (!x || x.hidden) continue;
-      const coverW = k === 'project' ? works.get(x.cover) || works.get(shownWorks(x)[0]) : x;
+      const coverW = k === 'project' ? coverOf(x) : x;
       entities[key] = {
         picKey: k === 'project' && coverW ? `work:${coverW.id}` : key,
         aspect: coverW?.photo?.height && coverW.photo.width ? coverW.photo.height / coverW.photo.width : 1,
@@ -176,6 +178,12 @@ export function planPage({ lists, site, known, orders: was = null, page, as = nu
     const p = projects.get(id);
     if (p && !p.hidden && !knownSet.has(`project:${p.id}`) && linkable(p)) navNew.push({ key: `project:${p.id}`, title: p.title || 'Untitled', href: projectPath(p) + '/' });
   }
-  plan.$page = { fields, nav, navNew, as: as ? `project:${as.id}` : null };
+  // Pictures only of works the artist hid since the import (none shown, none a shown project's
+  // cover): wherever the page shows them outside its lists, they don't show.
+  const keep = new Set([...site.works.filter((w) => !w.hidden).map(mediaName),
+    ...site.projects.filter((p) => !p.hidden && coverOf(p)).map((p) => mediaName(coverOf(p)))]);
+  const before = new Set(hiddenThen || []);
+  const hiddenPics = !hiddenThen ? [] : [...new Set(site.works.filter((w) => w.hidden && !before.has(w.id) && w.photo?.uri).map(mediaName))].filter((k) => !keep.has(k));
+  plan.$page = { fields, nav, navNew, hiddenPics, as: as ? `project:${as.id}` : null };
   return plan;
 }

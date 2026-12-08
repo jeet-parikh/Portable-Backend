@@ -102,7 +102,7 @@ export async function renderPage(tdir, site, { key, device = 'desk', relative = 
     await page.route('**/*', (r) => (r.request().url() === at ? r.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }) : r.abort()));
     await page.goto(at, { waitUntil: 'domcontentloaded', timeout: 30000 });
     const lists = await page.evaluate(readLists);
-    const plan = planPage({ lists, site, known: index.known, orders: index.orders, page: hit.entry, as: hit.as, have: have || new Set(all.map((p) => p.key)) });
+    const plan = planPage({ lists, site, known: index.known, orders: index.orders, hiddenThen: index.hiddenThen, page: hit.entry, as: hit.as, have: have || new Set(all.map((p) => p.key)) });
     await page.evaluate(fill, plan);
     out = await page.evaluate(serialize);
   } finally {

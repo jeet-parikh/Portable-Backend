@@ -232,7 +232,9 @@ export function renderSite(site, { mediaBase = 'media/', css = '' } = {}) {
   // ---------- the index ----------
   function cells(ids) {
     return ids.map((id, i) => {
-      const p = project.get(id), w = p ? work.get(p.cover) : work.get(id);
+      const p = project.get(id), c = p && work.get(p.cover);
+      // A cover the artist hid gives way to the project's first shown work.
+      const w = p ? (c && !c.hidden ? c : p.works.map((x) => work.get(x)).find((x) => x && !x.hidden) || c) : work.get(id);
       if (!w) return '';
       const title = p ? p.title : w.title, year = p ? p.year : w.year, section = p ? sectionTitle(p.section) : '';
       return `<a class="cell" href="${p ? projectFile.get(p.id) : workFile.get(id) || '#'}" data-section="${esc(p?.section || '')}"><div class="cover">${picture(w, i < 6)}</div>`

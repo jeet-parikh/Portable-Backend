@@ -202,7 +202,9 @@ export async function buildTemplates(run, { log = console.log } = {}) {
   const known = [...site.works.map((w) => `work:${w.id}`), ...site.projects.map((p) => `project:${p.id}`)];
   // The orders as imported: once the artist reorders, the page follows theirs.
   const orders = { home: site.home, ...Object.fromEntries(site.projects.map((p) => [p.id, p.works])) };
-  const index = { url, madeAt: Date.now(), pages, projectTemplate, known, orders, check: null };
+  // Works hidden as imported (extra copies, ones the site didn't show): those stay as the page has them.
+  const hiddenThen = site.works.filter((w) => w.hidden).map((w) => w.id);
+  const index = { url, madeAt: Date.now(), pages, projectTemplate, known, orders, hiddenThen, check: null };
   await writeFile(path.join(out, 'index.json'), JSON.stringify(index, null, 1));
 
   // 5. check: the home page, filled from the data as imported, against the original.

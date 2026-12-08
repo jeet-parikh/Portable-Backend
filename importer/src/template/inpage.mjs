@@ -553,6 +553,31 @@ export function fill(plan) {
   }
   // The page's own fields (a project's title and statement, a text page's blocks) and its menu.
   const pg = plan.$page || {};
+  if (pg.hiddenPics?.length) {
+    const hid = new Set(pg.hiddenPics);
+    const inItem = (el) => { for (let x = el; x; ) { if (x.closest?.('[data-pt-item]')) return true; const r = x.getRootNode(); x = r.host || (r.nodeType === 11 && [...document.querySelectorAll('template')].find((t) => t.content === r)?.parentElement) || null; } return false; };
+    const sweep = (rs, items) => {
+      let n = 0;
+      // (and shadow roots still written as <template shadowrootmode>)
+      const all = [...rs];
+      for (let i = 0; i < all.length; i++) for (const t of all[i].querySelectorAll('template')) all.push(t.content);
+      for (const im of all.flatMap((r) => [...r.querySelectorAll('img')])) {
+        if (items && inItem(im)) continue;
+        const refs = [im.getAttribute('src'), im.getAttribute('srcset'), im.getAttribute('data-src')].join(' ');
+        const ks = [...refs.matchAll(/\/media\/([0-9a-f]{12})\.webp/g)].map((m) => m[1]);
+        if (ks.length && ks.every((k) => hid.has(k))) { im.style.visibility = 'hidden'; im.removeAttribute('srcset'); im.setAttribute('src', 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'); n++; }
+      }
+      return n;
+    };
+    sweep(roots, true);
+    // The page's saved states (an open lightbox and its slides): the same there.
+    for (const sc of document.querySelectorAll('script[type="text/pt-html"]')) {
+      const t = document.createElement('template');
+      t.innerHTML = sc.textContent;
+      if (sweep([t.content], false)) sc.textContent = t.innerHTML.replace(/<\/(script)/gi, '&lt;/$1').replace(/<!--/g, '&lt;!--');
+    }
+  }
+
   const n = (x) => String(x || '').replace(/\s+/g, ' ').trim().toLowerCase();
   for (const el of document.querySelectorAll('[data-pt-field]')) {
     const v = pg.fields?.[el.getAttribute('data-pt-field')];
