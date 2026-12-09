@@ -57,9 +57,12 @@ const clean = (s, themeDir) => s.split(themeDir + '/').join('').split(here + '/'
 export function relativeLinks(text, depth) {
   const up = depth ? '../'.repeat(depth) : './';
   return text
+    // A url() inside a CSS variable is resolved where the variable is used: the theme's stylesheet
+    // in /_theme/, one folder down, whatever page sets it.
+    .replace(/(--[\w-]+\s*:\s*url\(\s*(?:["']|&#39;|&#x27;|&quot;)?)\/(?!\/)/gi, '$1../')
     .replace(/((?:href|src|action|poster|data-src)\s*=\s*["'])\/(?!\/)/gi, `$1${up}`)
     .replace(/(srcset\s*=\s*["'])([^"']*)/gi, (m, a, v) => a + v.replace(/(^|,\s*)\/(?!\/)/g, `$1${up}`))
-    .replace(/url\(\s*(["']?)\/(?!\/)/gi, `url($1${up}`);
+    .replace(/url\(\s*(["']|&#39;|&#x27;|&quot;)?\/(?!\/)/gi, (m, q = '') => `url(${q}${up}`);
 }
 
 /** Rewrites every page and stylesheet of a drawn site with relative links, for serving under a path. */
