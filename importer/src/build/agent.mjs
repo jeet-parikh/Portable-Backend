@@ -21,7 +21,8 @@ import { checkTheme, serveDir, DEVICES } from './checks.mjs';
 import { reviewSite } from './review.mjs';
 
 const here = path.dirname(new URL(import.meta.url).pathname);
-export const MODEL = 'claude-opus-5-5';
+// IMPORT_BUILD_MODEL picks another model for the builder (e.g. claude-sonnet-5-5, half the price).
+export const MODEL = process.env.IMPORT_BUILD_MODEL || 'claude-opus-5-5';
 
 // Like the crawler (crawl.mjs): some builders (Cargo) send no pictures to a browser calling itself headless.
 const UA = {
@@ -188,13 +189,16 @@ export async function buildSite({ siteDir, workDir, liveUrl, budgetUsd = 15, min
       env: { PATH: process.env.PATH, HOME: configDir, CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, CLAUDE_AGENT_SDK_CLIENT_APP: 'portable-importer' },
     };
 
-    let costUsd = 0, sessionId = null, checks = null, attempt = 0, reviewed = 0, review = null, fixes = 0;
+    // The SDK reports the session's running total (a resumed session included), so the builder's
+    // cost is its latest total, not a sum; the reviewer's calls are added on top.
+    let agentUsd = 0, reviewUsd = 0, sessionId = null, checks = null, attempt = 0, reviewed = 0, review = null, fixes = 0;
     const deadline = t0 + minutes * 60_000;
     let prompt = `Build this artist's site. Their current site is ${origin}/ . Start by reading SCHEMA.md, site.json and the screenshots in original/.`;
     // Rounds: the first writes the site; then each fixes what the checks found (up to `tries` in
     // all), or, once they pass, what the reviewer saw side by side with the original (`reviews`).
     for (attempt = 1; attempt <= tries + reviews; attempt++) {
-      const left = budgetUsd - costUsd;
+      const spent = () => agentUsd + reviewUsd;
+      const left = budgetUsd - spent();
       if (left < 0.5 || Date.now() > deadline) break;
       onStep(attempt === 1 ? 'Writing the site' : review && checks?.ok ? `Matching the original more closely (round ${reviewed})` : `Fixing what the checks found (try ${fixes + 1})`);
       const abort = new AbortController();
@@ -202,7 +206,7 @@ export async function buildSite({ siteDir, workDir, liveUrl, budgetUsd = 15, min
       try {
         for await (const m of query({ prompt, options: { ...options, maxBudgetUsd: left, abortController: abort, ...(sessionId ? { resume: sessionId } : {}) } })) {
           if (m.type === 'assistant') for (const b of m.message.content) { if (b.type === 'tool_use') log({ tool: b.name.replace('mcp__site__', ''), input: JSON.stringify(b.input).slice(0, 160) }); }
-          if (m.type === 'result') { costUsd += m.total_cost_usd || 0; sessionId = m.session_id; log({ result: m.subtype, turns: m.num_turns, costUsd: m.total_cost_usd }); }
+          if (m.type === 'result') { agentUsd = Math.max(agentUsd, m.total_cost_usd || 0); sessionId = m.session_id; log({ result: m.subtype, turns: m.num_turns, costUsd: m.total_cost_usd }); }
         }
       } catch (e) { log({ error: String(e.message || e).slice(0, 300) }); } finally { clearTimeout(timer); }
       onStep('Checking');
@@ -213,7 +217,7 @@ export async function buildSite({ siteDir, workDir, liveUrl, budgetUsd = 15, min
         continue;
       }
       // The checks pass: now how close is it? Built pages are drawn fresh for the reviewer.
-      if (reviewed >= reviews || budgetUsd - costUsd < 1 || deadline - Date.now() < 5 * 60_000) break;
+      if (reviewed >= reviews || budgetUsd - spent() < 1 || deadline - Date.now() < 5 * 60_000) break;
       onStep('Comparing with the original');
       try {
         await renderSite({ siteDir: workDir, themeDir, outDir });
@@ -221,24 +225,24 @@ export async function buildSite({ siteDir, workDir, liveUrl, budgetUsd = 15, min
         review = await reviewSite({ workDir, browser, shoot, base: srv.base });
       } catch (e) { log({ reviewError: String(e.message || e).slice(0, 300) }); break; }
       reviewed++;
-      costUsd += review.costUsd;
+      reviewUsd += review.costUsd;
       log({ review: review.verdict, issues: review.issues.length, costUsd: review.costUsd });
       const todo = review.issues.filter((i) => i.importance !== 'low');
       if (!todo.length) break;
       prompt = `A reviewer compared your built pages with the original, side by side (the pictures are in review/: left the original, right yours; open them with Read). Their verdict: ${review.verdict}. Fix these differences, most important first. Check each fix with screenshot (and original or inspect when you need to measure), keep everything driven by the data, then build and run check again.\n${todo.map((i) => `- [${i.importance}] ${i.page} (${i.device}): ${i.what} Fix: ${i.fix}`).join('\n')}`;
     }
     // The last round fixed what the reviewer saw: look once more, for the record.
-    if (review && checks?.ok && review.issues.some((i) => i.importance !== 'low') && budgetUsd - costUsd > 0.3) {
+    if (review && checks?.ok && review.issues.some((i) => i.importance !== 'low') && budgetUsd - agentUsd - reviewUsd > 0.3) {
       try {
         await renderSite({ siteDir: workDir, themeDir, outDir });
         srv ||= await serveDir(outDir);
         review = await reviewSite({ workDir, browser, shoot, base: srv.base });
-        costUsd += review.costUsd;
+        reviewUsd += review.costUsd;
         log({ finalReview: review.verdict, issues: review.issues.length });
       } catch (e) { log({ reviewError: String(e.message || e).slice(0, 300) }); }
     }
     const notes = await readFile(path.join(themeDir, 'NOTES.md'), 'utf8').catch(() => '');
-    return { ok: !!checks?.ok, themeDir, costUsd: +costUsd.toFixed(3), seconds: Math.round((Date.now() - t0) / 1000), tries: attempt, reviewed, verdict: review?.verdict ?? null, issues: review?.issues ?? [], checks, notes };
+    return { ok: !!checks?.ok, themeDir, costUsd: +(agentUsd + reviewUsd).toFixed(3), seconds: Math.round((Date.now() - t0) / 1000), tries: attempt, reviewed, verdict: review?.verdict ?? null, issues: review?.issues ?? [], checks, notes };
   } finally {
     await srv?.close();
     await browser.close();
