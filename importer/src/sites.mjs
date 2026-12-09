@@ -18,7 +18,7 @@
 //   PUT  /sites/<slug>             {site, pending?}    save the working copy
 //   POST /sites/<slug>/media       a picture (the body is the file)  -> {uri, width, height}
 //   POST /sites/<slug>/publish     draw the working copy and make it the live site
-//   GET  /sites/<slug>/media/<f>   one picture
+//   GET  /sites/<slug>/media/<f>   one picture; ?w=96|192|320|640 for a small copy (webp)
 //   GET  /sites/<slug>/draft/<page>  the working copy drawn, for the studio's preview
 //   POST /sites/<slug>/ask          {path, message, rect, viewport, scrollY, elements}  "select an
 //                                   area, say what to change": 202 {id}
@@ -47,6 +47,9 @@ const SLUG = /^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$/;
 const RESERVED = new Set(['www', 'app', 'api', 'admin', 'studio', 'portable', 'help', 'support', 'mail', 'blog', 'docs', 'static', 'assets', 'media', 'login', 'signup', 'account', 'settings', 'status']);
 const TYPES = { '.html': 'text/html; charset=utf-8', '.json': 'application/json', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.otf': 'font/otf', '.avif': 'image/avif', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.svg': 'image/svg+xml', '.mp4': 'video/mp4' };
 const readJson = async (f, d) => { try { return JSON.parse(await readFile(f, 'utf8')); } catch (e) { if (d !== undefined) return d; throw e; } };
+
+/** The thumbnail widths the studio asks for (?w=), at 1x and 2x screens. */
+const THUMB_WIDTHS = new Set([96, 192, 320, 640]);
 
 export function sitesFor({ dir, importSite }) {
   const root = path.resolve(dir);
@@ -339,7 +342,22 @@ export function sitesFor({ dir, importSite }) {
     if (parts[2] === 'history' && parts.length === 3 && req.method === 'GET') return send(res, 200, await history(slug));
     if (parts[2] === 'media' && parts.length === 4 && req.method === 'GET') {
       const f = within(path.join(home(slug), 'media'), parts[3]);
-      return f ? sendFile(res, f, 'private, max-age=31536000, immutable') : fail(res, 404, 'not found');
+      if (!f) return fail(res, 404, 'not found');
+      // ?w=<px>: a small copy for the studio's lists, made once and kept (pictures never change: their
+      // names are their contents). Sites have hundreds of 2000 px pictures; lists need 100 px ones.
+      const w = Number(url.searchParams.get('w'));
+      if (THUMB_WIDTHS.has(w) && /\.(webp|jpe?g|png|gif|avif)$/i.test(f)) {
+        const t = path.join(home(slug), '.thumbs', String(w), path.basename(f).replace(/\.[^.]+$/, '.webp'));
+        if (!(await stat(t).catch(() => null))) {
+          if (!(await stat(f).catch(() => null))) return fail(res, 404, 'not found');
+          await mkdir(path.dirname(t), { recursive: true });
+          const tmp = `${t}.${randomBytes(4).toString('hex')}`;
+          await sharp(f, { animated: false }).rotate().resize({ width: w, withoutEnlargement: true }).webp({ quality: 72 }).toFile(tmp);
+          await rename(tmp, t);
+        }
+        return sendFile(res, t, 'private, max-age=31536000, immutable');
+      }
+      return sendFile(res, f, 'private, max-age=31536000, immutable');
     }
     if (parts[2] === 'draft' && req.method === 'GET') {
       if (parts.length === 3 && !url.pathname.endsWith('/')) { res.writeHead(301, { location: `${url.pathname}/` }); return res.end(); }
