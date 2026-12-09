@@ -191,7 +191,7 @@ export function sitesFor({ dir, importSite }) {
       const page = await ctx.newPage();
       await page.route('**/media/**', (r) => r.fulfill({ path: path.join(home(slug), 'media', path.basename(new URL(r.request().url()).pathname)) }).catch(() => r.abort()));
       await page.goto(srv.base + ask.path, { waitUntil: 'load', timeout: 20000 });
-      await page.evaluate((y) => scrollTo(0, y), ask.scrollY || 0);
+      await page.evaluate((y) => scrollTo({ top: y, behavior: 'instant' }), ask.scrollY || 0);
       await page.waitForTimeout(500);
       const screen = await page.screenshot();
       const pad = 24, { x, y, w, h } = ask.rect;

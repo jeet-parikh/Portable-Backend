@@ -39,13 +39,13 @@ function pagesToShow(site) {
 }
 
 /** A screenshot of a page: the top 2400 css px, scrolled through first so lazy pictures load. */
-async function shoot(browser, url, device, { hideBanners = false } = {}) {
+export async function shoot(browser, url, device, { hideBanners = false } = {}) {
   const ctx = await browser.newContext({ ...DEVICES[device], deviceScaleFactor: 1, ...(hideBanners ? { userAgent: UA[device] } : {}) });
   const page = await ctx.newPage();
   try {
     let res = await page.goto(url, { waitUntil: 'load', timeout: 45000 }).catch(() => null);
     if (res?.status() === 404 && url.endsWith('/') && new URL(url).pathname !== '/') res = await page.goto(url.slice(0, -1), { waitUntil: 'load', timeout: 45000 }).catch(() => null);
-    await page.evaluate(async () => { for (let y = 0; y < 2400; y += 400) { scrollTo(0, y); await new Promise((r) => setTimeout(r, 120)); } scrollTo(0, 0); }).catch(() => {});
+    await page.evaluate(async () => { for (let y = 0; y < 2400; y += 400) { scrollTo({ top: y, behavior: 'instant' }); await new Promise((r) => setTimeout(r, 120)); } scrollTo({ top: 0, behavior: 'instant' }); }).catch(() => {});
     await page.waitForTimeout(hideBanners ? 2000 : 500);
     if (hideBanners) await page.addStyleTag({ content: '[class*="cookie" i],[id*="cookie" i],[class*="consent" i],[class*="popup" i][class*="overlay" i]{display:none!important}' }).catch(() => {});
     if (!hideBanners) {
@@ -60,8 +60,10 @@ async function shoot(browser, url, device, { hideBanners = false } = {}) {
     const total = Math.min(2400, await page.evaluate(() => document.documentElement.scrollHeight).catch(() => vh));
     const parts = [];
     for (let y = 0; y < total; y += vh) {
-      const at = await page.evaluate((t) => { scrollTo(0, t); return scrollY; }, y).catch(() => y);
+      // Instantly: many sites scroll smoothly, and a frame read mid-scroll lands in the wrong place.
+      await page.evaluate((t) => scrollTo({ top: t, behavior: 'instant' }), y).catch(() => {});
       await page.waitForTimeout(700);
+      const at = await page.evaluate(() => scrollY).catch(() => y);
       const shot = await page.screenshot();
       const h = Math.min(vh, total - at);
       if (h <= 0) break;
