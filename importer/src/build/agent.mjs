@@ -18,6 +18,7 @@ import path from 'node:path';
 import { data } from './portable.mjs';
 import { renderSite } from './render.mjs';
 import { checkTheme, serveDir, DEVICES } from './checks.mjs';
+import { reviewSite } from './review.mjs';
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 export const MODEL = 'claude-opus-5-5';
@@ -88,7 +89,7 @@ async function schemaDoc() {
   return '# site.json\n\nFrom Portable\'s source (the typedefs describe every field):\n\n```js\n' + head.trim() + '\n```\n';
 }
 
-export async function buildSite({ siteDir, workDir, liveUrl, budgetUsd = 15, minutes = 30, tries = 3, onStep = () => {}, log = () => {} }) {
+export async function buildSite({ siteDir, workDir, liveUrl, budgetUsd = 15, minutes = 35, tries = 3, reviews = 2, onStep = () => {}, log = () => {} }) {
   const t0 = Date.now();
   siteDir = path.resolve(siteDir); workDir = path.resolve(workDir);
   const site = JSON.parse(await readFile(path.join(siteDir, 'site.json'), 'utf8'));
@@ -183,13 +184,15 @@ export async function buildSite({ siteDir, workDir, liveUrl, budgetUsd = 15, min
       env: { PATH: process.env.PATH, HOME: configDir, CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, CLAUDE_AGENT_SDK_CLIENT_APP: 'portable-importer' },
     };
 
-    let costUsd = 0, sessionId = null, checks = null, attempt = 0;
+    let costUsd = 0, sessionId = null, checks = null, attempt = 0, reviewed = 0, review = null, fixes = 0;
     const deadline = t0 + minutes * 60_000;
     let prompt = `Build this artist's site. Their current site is ${origin}/ . Start by reading SCHEMA.md, site.json and the screenshots in original/.`;
-    for (attempt = 1; attempt <= tries; attempt++) {
+    // Rounds: the first writes the site; then each fixes what the checks found (up to `tries` in
+    // all), or, once they pass, what the reviewer saw side by side with the original (`reviews`).
+    for (attempt = 1; attempt <= tries + reviews; attempt++) {
       const left = budgetUsd - costUsd;
       if (left < 0.5 || Date.now() > deadline) break;
-      onStep(attempt === 1 ? 'Writing the site' : `Fixing what the checks found (try ${attempt})`);
+      onStep(attempt === 1 ? 'Writing the site' : review && checks?.ok ? `Matching the original more closely (round ${reviewed})` : `Fixing what the checks found (try ${fixes + 1})`);
       const abort = new AbortController();
       const timer = setTimeout(() => abort.abort(), Math.max(60_000, deadline - Date.now()));
       try {
@@ -200,11 +203,38 @@ export async function buildSite({ siteDir, workDir, liveUrl, budgetUsd = 15, min
       } catch (e) { log({ error: String(e.message || e).slice(0, 300) }); } finally { clearTimeout(timer); }
       onStep('Checking');
       checks = await checkTheme({ siteDir: workDir, themeDir, workDir: path.join(workDir, '.check'), browser });
-      if (checks.ok) break;
-      prompt = `The checks found these problems. Fix every one, build, and run check again:\n- ${checks.failures.join('\n- ')}`;
+      if (!checks.ok) {
+        if (++fixes >= tries) break;
+        prompt = `The checks found these problems. Fix every one, build, and run check again:\n- ${checks.failures.join('\n- ')}`;
+        continue;
+      }
+      // The checks pass: now how close is it? Built pages are drawn fresh for the reviewer.
+      if (reviewed >= reviews || budgetUsd - costUsd < 1 || deadline - Date.now() < 5 * 60_000) break;
+      onStep('Comparing with the original');
+      try {
+        await renderSite({ siteDir: workDir, themeDir, outDir });
+        srv ||= await serveDir(outDir);
+        review = await reviewSite({ workDir, browser, shoot, base: srv.base });
+      } catch (e) { log({ reviewError: String(e.message || e).slice(0, 300) }); break; }
+      reviewed++;
+      costUsd += review.costUsd;
+      log({ review: review.verdict, issues: review.issues.length, costUsd: review.costUsd });
+      const todo = review.issues.filter((i) => i.importance !== 'low');
+      if (!todo.length) break;
+      prompt = `A reviewer compared your built pages with the original, side by side (the pictures are in review/: left the original, right yours; open them with Read). Their verdict: ${review.verdict}. Fix these differences, most important first. Check each fix with screenshot (and original or inspect when you need to measure), keep everything driven by the data, then build and run check again.\n${todo.map((i) => `- [${i.importance}] ${i.page} (${i.device}): ${i.what} Fix: ${i.fix}`).join('\n')}`;
+    }
+    // The last round fixed what the reviewer saw: look once more, for the record.
+    if (review && checks?.ok && review.issues.some((i) => i.importance !== 'low') && budgetUsd - costUsd > 0.3) {
+      try {
+        await renderSite({ siteDir: workDir, themeDir, outDir });
+        srv ||= await serveDir(outDir);
+        review = await reviewSite({ workDir, browser, shoot, base: srv.base });
+        costUsd += review.costUsd;
+        log({ finalReview: review.verdict, issues: review.issues.length });
+      } catch (e) { log({ reviewError: String(e.message || e).slice(0, 300) }); }
     }
     const notes = await readFile(path.join(themeDir, 'NOTES.md'), 'utf8').catch(() => '');
-    return { ok: !!checks?.ok, themeDir, costUsd: +costUsd.toFixed(3), seconds: Math.round((Date.now() - t0) / 1000), tries: Math.min(attempt, tries), checks, notes };
+    return { ok: !!checks?.ok, themeDir, costUsd: +costUsd.toFixed(3), seconds: Math.round((Date.now() - t0) / 1000), tries: attempt, reviewed, verdict: review?.verdict ?? null, issues: review?.issues ?? [], checks, notes };
   } finally {
     await srv?.close();
     await browser.close();

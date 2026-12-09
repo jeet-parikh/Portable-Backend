@@ -197,6 +197,51 @@ async function savePicture(src) {
   }
   return null;
 }
+// A video file the site plays itself (an .mp4 on the builder's own servers, as Cargo has): copied
+// like the pictures, with a still from its first second as the work's picture.
+const VIDEO_FILE = /\.(mp4|webm|mov|m4v)(\?|$)/i;
+async function saveVideos(works) {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch();
+  const ctx = await browser.newContext({ viewport: { width: 2000, height: 2000 }, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36' });
+  let done = 0;
+  try {
+    await pool(works, 3, async (w) => {
+      const src = w.src;
+      const name = sha(src);
+      // The file itself, up to 80 MB.
+      try {
+        const res = await fetch(src, { signal: AbortSignal.timeout(120000), headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36' } });
+        const len = Number(res.headers.get('content-length') || 0);
+        if (res.ok && (!len || len <= 80e6)) {
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.length <= 80e6) { const ext = (src.match(VIDEO_FILE)?.[1] || 'mp4').toLowerCase(); await writeFile(path.join(out, 'media', `${name}.${ext}`), buf); w.src = `media/${name}.${ext}`; }
+        }
+      } catch {}
+      // A still, drawn by the browser from the video.
+      const page = await ctx.newPage();
+      try {
+        await page.setContent(`<body style="margin:0;background:#000"><video id="v" muted playsinline preload="auto" src="${src.replace(/"/g, '&quot;')}"></video></body>`);
+        const size = await page.evaluate(() => new Promise((res) => {
+          const v = document.getElementById('v');
+          const seek = () => { v.currentTime = Math.min(1, (v.duration || 2) / 4); };
+          v.addEventListener('seeked', () => res({ w: v.videoWidth, h: v.videoHeight }), { once: true });
+          if (v.readyState >= 2) seek(); else v.addEventListener('loadeddata', seek, { once: true });
+          setTimeout(() => res(null), 30000);
+        }));
+        if (size?.w) {
+          await page.evaluate(({ w, h }) => { const v = document.getElementById('v'); const k = Math.min(1, 2000 / Math.max(w, h)); v.style.width = `${Math.round(w * k)}px`; v.style.height = `${Math.round(h * k)}px`; }, size);
+          const shot = await page.locator('#v').screenshot();
+          const file = path.join(out, 'media', `${name}.webp`);
+          const info = await sharp(shot).webp({ quality: 82 }).toFile(file);
+          w.photo = { id: `photo_${w.id}`, uri: `media/${name}.webp`, width: info.width, height: info.height };
+          done++;
+        }
+      } catch {} finally { await page.close(); }
+    });
+  } finally { await browser.close(); }
+  return done;
+}
 async function pool(items, n, fn) {
   const results = new Array(items.length);
   let next = 0;
@@ -566,6 +611,11 @@ async function convert(theme) {
     const still = await videoStill(w.src);
     if (still) pics.push({ work: w, src: still });
   }));
+  // A video file the site plays itself gets copied, and a still of its own.
+  const files = works.filter((w) => w.kind === 'video' && VIDEO_FILE.test(w.src || '') && /^https:/.test(w.src) && w.photo?.uri === w.src);
+  if (files.length) await step(`save ${files.length} videos`, () => saveVideos(files));
+  // A video whose still couldn't be had keeps no picture: left out rather than shown as an empty box.
+  for (const w of files) if (w.photo?.uri === w.src || VIDEO_FILE.test(w.photo?.uri || '')) { w.hidden = true; w.onSite = false; }
   // (A widget that is not a video, a feed of posts, has nothing to show here.)
   for (const w of bare) if (w.kind === 'embed' && !/(youtube|youtu\.be|vimeo|soundcloud|spotify|bandcamp)/.test(w.src) && !pics.some((p) => p.work === w)) { w.hidden = true; w.onSite = false; }
   const saved = await step(`save ${pics.length} pictures`, () => pool(pics, 8, (p) => savePicture(p.src)));
@@ -676,7 +726,7 @@ if (main) {
         await makeRelative(path.join(out, 'look'));
       } catch (e) { drawError = e.message; }
     }
-    const record = { ok: !drawError && pages > 0, checksPassed: r.ok, costUsd: r.costUsd, seconds: r.seconds, tries: r.tries, failures: r.checks?.failures || [], error: drawError };
+    const record = { ok: !drawError && pages > 0, checksPassed: r.ok, verdict: r.verdict ?? null, reviewed: r.reviewed ?? 0, costUsd: r.costUsd, seconds: r.seconds, tries: r.tries, failures: r.checks?.failures || [], issues: r.issues || [], error: drawError };
     await mkdir(path.join(run, 'theme'), { recursive: true });
     await writeFile(path.join(run, 'theme', 'build.json'), JSON.stringify(record, null, 1));
     if (!record.ok) throw new Error(`Couldn't build the site: ${String(drawError || 'it draws no pages').slice(0, 300)}`);

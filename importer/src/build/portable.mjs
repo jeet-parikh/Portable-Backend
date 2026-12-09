@@ -26,10 +26,21 @@ export function data(site) {
   const pageHref = (pg) => { const x = pg.sourceUrl && pathOf(pg.sourceUrl); return (x && x !== '/' ? x : `/${pg.id}`) + '/'; };
   /** A picture's address. */
   const img = (w) => (w ? '/' + w.photo.uri.replace(/^\/+/, '') : '');
+  /** A video work's own file ("/media/x.mp4"), to play in a <video> with img(w) as its poster; '' otherwise. */
+  const videoOf = (w) => (w?.kind === 'video' && w.src ? (/^media\//.test(w.src) ? '/' + w.src : /\.(mp4|webm|mov|m4v)(\?|$)/i.test(w.src) ? w.src : '') : '');
+  /** A video or player from another site (YouTube, Vimeo, SoundCloud…), for an <iframe>; '' otherwise. */
+  const embedOf = (w) => {
+    if (!w || w.kind === 'image' || !w.src || videoOf(w)) return '';
+    const yt = w.src.match(/(?:youtube(?:-nocookie)?\.com\/(?:embed\/|watch\?v=|v\/|shorts\/)|youtu\.be\/)([\w-]{11})/)?.[1];
+    if (yt) return `https://www.youtube-nocookie.com/embed/${yt}`;
+    const vm = w.src.match(/vimeo\.com\/(?:video\/)?(\d+)/)?.[1];
+    if (vm) return `https://player.vimeo.com/video/${vm}`;
+    return /^https:\/\//.test(w.src) ? w.src : '';
+  };
   /** Height / width of a work's picture (1 when unknown). */
   const aspect = (w) => (w?.photo?.width && w.photo.height ? w.photo.height / w.photo.width : 1);
   const sections = site.sections;
-  return { site, works, projects, worksOf, coverOf, shownProjects, homeProjects, projectHref, pageHref, img, aspect, sections, pages: site.pages, account: site.account, links: site.links };
+  return { site, works, projects, worksOf, coverOf, shownProjects, homeProjects, projectHref, pageHref, img, videoOf, embedOf, aspect, sections, pages: site.pages, account: site.account, links: site.links };
 }
 
 /**

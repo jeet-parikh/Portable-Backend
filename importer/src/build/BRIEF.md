@@ -60,9 +60,13 @@ without anyone touching it again, and stay clear enough for that AI to change la
    `field('project', p.id, 'title')`, `field('project', p.id, 'statement.0')`,
    `field('work', w.id, 'title')` (also caption/year/size/material), `field('page', pg.id, 'title')`,
    `field('page', pg.id, 'block.<i>')`, `field('account', null, 'name')`.
-6. **Escape all text** with `esc()`. `block.html` is already safe to insert as it is.
-7. **Desktop and phone**, like the original.
-8. **No shop.** Portable doesn't sell things (yet). Leave out carts and bag icons, item counts,
+6. **Works can be videos.** `videoOf(w)` is a video file to play in `<video>` (poster `img(w)`),
+   `embedOf(w)` a YouTube/Vimeo/… player for an `<iframe>`. Show them as the original does (often
+   muted, looping and playing by themselves in a grid; with controls on a project page). Every
+   other work is a picture: `img(w)`.
+7. **Escape all text** with `esc()`. `block.html` is already safe to insert as it is.
+8. **Desktop and phone**, like the original.
+9. **No shop.** Portable doesn't sell things (yet). Leave out carts and bag icons, item counts,
    prices, "Buy", "Add to cart", "Shop" or "Store" links and buttons, checkout, newsletter sign-up
    forms, cookie banners and site-builder badges, even when the original shows them. Keep the
    space they took looking natural (the menu just has one item fewer). "Sold" notes in the
@@ -74,9 +78,26 @@ Side by side with the original, someone who knows the site should feel it's the 
 layout, type, spacing, colours, menu, how pictures are arranged, how a project page reads. Small
 differences are fine; a different feel is not. Don't add things the original doesn't have.
 
-Work in this order: read SCHEMA.md and site.json, look at the originals, write a first theme,
-build, then compare your screenshots with the originals page by page on desktop and phone, and
-fix differences until it's as close as you can get. Run `check` and fix every failure.
+Work in this order:
+
+1. Read SCHEMA.md and site.json, and look at every screenshot in original/.
+2. **Measure before you write CSS.** Screenshots are small; numbers are exact. With `inspect`, on
+   desktop and phone, read the original's: fonts (family, size, weight, line height, letter
+   spacing, case) of the menu, site title, headings, captions and body text; colours (text,
+   links, backgrounds); the page width, side margins and spacing between blocks; the header and
+   footer (height, what's in them, fixed or not); and how pictures are laid out: columns, gaps,
+   each picture's width and height, cropped or whole, captions under, beside or on hover. Load
+   the fonts the original uses (Google Fonts, or the closest free match if it's a paid font).
+   One `inspect` can return many numbers at once: `[...document.querySelectorAll('nav a')].map(e =>
+   ({t: e.innerText, ...(({fontFamily, fontSize, fontWeight, letterSpacing, textTransform, color}) =>
+   ({fontFamily, fontSize, fontWeight, letterSpacing, textTransform, color}))(getComputedStyle(e))}))`.
+3. Write the theme, build, and compare your screenshots with the originals page by page, desktop
+   and phone. Look at the original pages you haven't been given too (a project page that looks
+   different, a text page) with `original`.
+4. Fix differences until it's as close as you can get. Run `check` and fix every failure.
+
+After that, a reviewer compares your pages with the original side by side and may send you
+differences to fix: fix them the same careful way.
 
 When you finish, write `theme/NOTES.md`: what you matched, what you couldn't, and any place the
 data was missing something you needed.
