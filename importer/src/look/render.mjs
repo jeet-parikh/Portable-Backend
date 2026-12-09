@@ -352,6 +352,7 @@ export function renderSite(site, { mediaBase = 'media/', css = '' } = {}) {
   for (const pg of site.pages) {
     const blocks = pg.blocks.map((b) => b.type === 'heading' ? `<h2>${esc(b.text)}</h2>`
       : b.type === 'text' ? `<p>${esc(b.text)}</p>`
+      : b.type === 'image' ? `<figure><img src="${esc(uri(b))}" alt="${esc(b.alt || '')}" width="${b.width || ''}" height="${b.height || ''}" loading="lazy">${b.caption ? `<figcaption>${esc(b.caption)}</figcaption>` : ''}</figure>`
       : `<section>${b.title ? `<h2>${esc(b.title)}</h2>` : ''}<ul>${(b.items || []).map((it) => `<li>${it.href ? `<a href="${esc(it.href)}">${esc(it.text)}</a>` : esc(it.text)}${it.note ? ` <span class="muted">${esc(it.note)}</span>` : ''}</li>`).join('')}</ul></section>`).join('');
     files[pageFile.get(pg.id)] = shell({ title: pg.title, current: `page:${pg.id}`, body: `<article class="page"><h1>${esc(pg.title)}</h1>${blocks}</article>` });
   }

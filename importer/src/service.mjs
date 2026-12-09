@@ -25,7 +25,9 @@
 //   DATA_DIR            where imports are kept (./data/imports)
 //   MAX_CONCURRENT      imports at once (2; each runs its own browser)
 //   IMPORT_MAX_USD      model spend cap per import (3)
-//   IMPORT_TIMEOUT_MIN  an import still running after this is stopped (20)
+//   IMPORT_TIMEOUT_MIN  an import still running after this is stopped (20; 50 with IMPORT_BUILD)
+//   IMPORT_BUILD        1: build each site as its own code in their look (src/build/), checked
+//   IMPORT_BUILD_MAX_USD  spend cap for that build (15)
 //   IMPORTS_PER_DAY, IMPORTS_PER_VISITOR_HOUR, MAX_QUEUED   limits on starting imports (200, 6, 20; 0 = none)
 //   ANTHROPIC_API_KEY   the model; without it imports use the layout-only draft
 //   SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY   also store results in Supabase
@@ -52,7 +54,7 @@ const PORT = Number(process.env.PORT || 8080);
 const DATA = path.resolve(process.env.DATA_DIR || path.join(here, '..', 'data', 'imports'));
 const MAX_CONCURRENT = Math.max(1, Number(process.env.MAX_CONCURRENT || 2));
 const MAX_USD = Number(process.env.IMPORT_MAX_USD || 3);
-const TIMEOUT_MS = Number(process.env.IMPORT_TIMEOUT_MIN || 20) * 60000;
+const TIMEOUT_MS = Number(process.env.IMPORT_TIMEOUT_MIN || (process.env.IMPORT_BUILD === '1' ? 50 : 20)) * 60000;
 if (!TOKEN && HOST !== '127.0.0.1') { console.error('SERVICE_TOKEN is required when the service is reachable from outside this machine.'); process.exit(1); }
 
 const exists = (f) => access(f).then(() => true, () => false);
@@ -142,7 +144,8 @@ function pump() {
 
 // The importer prints "✓ <step>  12.3s" as each step ends; the step under way
 // is the next one in this list.
-const STEPS = ['read every page', 'sort into projects and pages', 'measure the design', 'convert to Portable', 'copy their site', 'draw the preview'];
+const BUILD = process.env.IMPORT_BUILD === '1'; // each site built as its own code (src/build/)
+const STEPS = ['read every page', 'sort into projects and pages', 'measure the design', 'convert to Portable', ...(BUILD ? ['build their site'] : []), 'copy their site', 'draw the preview'];
 // An import is a tree of processes (importer, crawler, Chromium). Each runs in
 // its own process group so stopping it stops all of them.
 function stopTree(child) {

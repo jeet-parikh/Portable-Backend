@@ -16,7 +16,8 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
@@ -25,6 +26,7 @@ import './netguard.mjs';
 import { extractJson, hasApiKey, spent } from './llm.mjs';
 import { ALL_SHOWN, PALETTE_COLORS, normalizeSite } from './portable-site.mjs';
 import { buildTheme, layoutTargets } from './theme.mjs';
+import { chromeOf, homeSectionsOf, labelsOf, linkFor, locationIn, menuFrom, readCrawl, projectLinks, richBlocks, richStatement, socialLinks } from './page-extras.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -127,13 +129,17 @@ export function splitByPattern(caption) {
   return r;
 }
 
+// An answer whose words are not in its caption belongs to another caption: the pattern split stays.
+const squashWords = (t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+const fitsCaption = (caption, r) => [r.title, r.size, r.material].every((f) => !f || squashWords(caption).includes(squashWords(f)));
+
 // (The model's answers are kept beside the run, so a re-run asks only about captions it has not seen.)
 async function splitCaptions(items, cacheFile = null) {
   const res = items.map((c) => splitByPattern(c));
   if (!useModel || !items.length) return res;
   const cache = cacheFile ? await readJson(cacheFile).catch(() => ({})) : {};
   const todo = [];
-  items.forEach((c, i) => { if (cache[c]) res[i] = cache[c]; else todo.push(i); });
+  items.forEach((c, i) => { if (cache[c] && fitsCaption(c, cache[c])) res[i] = cache[c]; else todo.push(i); });
   if (!todo.length) return res;
   const fresh = await splitCaptionsByModel(todo.map((i) => items[i]));
   todo.forEach((i, k) => { if (fresh[k]) { res[i] = fresh[k]; cache[items[i]] = fresh[k]; } });
@@ -153,7 +159,12 @@ async function splitCaptionsByModel(items) {
   for (let s = 0; s < items.length; s += BATCH) {
     const chunk = items.slice(s, s + BATCH);
     jobs.push(extractJson({ system: SYSTEM, schema: SCHEMA, model: 'haiku', prompt: `Split each caption. Return one entry per caption, with its number as i.\n\n${chunk.map((c, k) => `[${s + k}] ${JSON.stringify(c)}`).join('\n')}` })
-      .then(({ data }) => { for (const x of data.items) if (x.i >= s && x.i < s + chunk.length) res[x.i] = { title: x.title, year: x.year, size: x.size, material: x.material }; })
+      .then(({ data }) => {
+        for (const x of data.items) {
+          if (!(x.i >= s && x.i < s + chunk.length) || !fitsCaption(items[x.i], x)) continue;
+          res[x.i] = { title: x.title, year: x.year, size: x.size, material: x.material };
+        }
+      })
       .catch((e) => console.log(`  caption model failed (${String(e.message).slice(0, 80)}); kept pattern split`)));
   }
   await Promise.all(jobs);
@@ -317,6 +328,53 @@ const safeHost = (u) => { try { return new URL(u).hostname; } catch { return '';
 function labelFor(l) {
   if (/\p{L}{2}/u.test(l.label || '')) return l.label;
   try { const h = new URL(l.href).hostname.replace(/^www\./, ''); return SERVICES[h.split('.')[0]] || h; } catch { return l.label; }
+}
+
+// Text pages get their address, formatting and pictures; the home page its own sections;
+// the site its menu, fixed words and profile links. Pictures found here are saved like works'.
+async function extras({ content, crawl, name, projects, works, pages, pics, look, logoKey }) {
+  const read = await readCrawl(run);
+  const origin = read.origin || crawl.origin || url;
+  const chrome = chromeOf(read.pages);
+  const byUrl = new Map(read.pages.map((p) => [p.url.replace(/\/+$/, ''), p]));
+  const bySlug = new Map(read.pages.map((p) => [p.slug, p]));
+  const readPages = (await readJson(path.join(run, 'extract', 'pages.json')).catch(() => ({ pages: [] }))).pages || [];
+  const urlOf = new Map(readPages.map((p) => [p.id, p.url]));
+  const workKeys = new Set(pics.map((p) => imageKey(p.src)));
+  const toSave = [];
+  // Text pages.
+  for (const pg of pages) {
+    const crawled = bySlug.get(pg.id) || byUrl.get((urlOf.get(pg.id) || '').replace(/\/+$/, ''));
+    pg.sourceUrl = crawled?.url || urlOf.get(pg.id) || '';
+    pg.blocks = richBlocks(pg.blocks || [], crawled, origin, { chrome, skip: (src) => imageKey(src) === logoKey });
+    for (const b of pg.blocks) if (b.type === 'image') toSave.push(b);
+  }
+  // Projects' statements, with their links and emphasis.
+  for (const pr of projects) {
+    const crawled = byUrl.get((pr.sourceUrl || '').replace(/\/+$/, ''));
+    const html = richStatement(pr.statement, crawled, origin, { chrome });
+    if (html) pr.statementHtml = html;
+    const links = projectLinks(crawled, origin, { chrome });
+    if (links.length) pr.links = links;
+  }
+  // The home page's own sections.
+  const menuHrefs = new Set([...(read.home?.dom.menu || []).map((m) => linkFor(m.href, read.home.url, origin)), ...(content.site.menu || []).map((m) => linkFor(m.href, origin, origin))].filter(Boolean));
+  const captions = new Set(works.flatMap((w) => [w.caption, ...(w.caption || '').split('\n'), w.title]).map((t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')).filter(Boolean));
+  const said = new Set([name, content.site.footer].map((t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')).filter(Boolean));
+  const n = (t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  const menuLabels = new Set([...(look?.layout?.menu || []).map((m) => n(m.label)), ...(content.site.menu || []).map((m) => n(m.label)), ...projects.map((p) => n(p.title))].filter(Boolean));
+  const pagePaths = new Set(pages.map((pg) => linkFor(pg.sourceUrl, origin, origin)).filter(Boolean));
+  const homeSections = homeSectionsOf(read.home, origin, { chrome, menuHrefs, menuLabels, pagePaths, captions, skipText: said,
+    isWorkPicture: (src) => workKeys.has(imageKey(src)) });
+  for (const b of homeSections) if (b.type === 'image') toSave.push(b);
+  // (A home page that is only a gallery says nothing of its own.)
+  const saved = await pool(toSave, 6, (b) => savePicture(b.src));
+  toSave.forEach((b, i) => { if (saved[i]) Object.assign(b, saved[i]); b.width = saved[i]?.width || b.width; b.height = saved[i]?.height || b.height; delete b.src; });
+  const keep = (list) => list.filter((b) => b.type !== 'image' || b.uri);
+  for (const pg of pages) pg.blocks = keep(pg.blocks);
+  const menu = menuFrom(look?.layout?.menu);
+  const labels = labelsOf(read.pages, { chrome, footer: (content.site.footer || '').trim(), name, menuLabels: new Set([...menu.map((m) => m.label), ...menu.flatMap((m) => (m.children || []).map((c) => c.label)), ...(content.site.menu || []).map((m) => m.label)]) });
+  return { homeSections: keep(homeSections), menu, labels, social: socialLinks(read.pages) };
 }
 
 async function convert(theme) {
@@ -516,12 +574,21 @@ async function convert(theme) {
   // Their own look, to draw the same work the way their site had it.
   const look = await lookFrom(theme, projects, sections, content, { works, pages, arrange });
 
+  // Everything else the pages show: formatting and pictures on text pages, the home page's own
+  // words, the menu as written, the words every page repeats, and the artist's profiles.
+  const site0 = await step('keep the rest of each page', () => extras({ content, crawl, name, projects, works, pages, pics, look, logoKey }));
+
+  const otherLinks = (content.site.links || []).filter((l) => /^https?:/.test(l.href || '') && safeHost(l.href).includes('.') && !/(^|\.)(format\.com|squarespace\.com|cargo\.site|cargocollective\.com|wix\.com|webflow\.(com|io)|myportfolio\.com|adobe\.com|pixpa\.com)/i.test(safeHost(l.href)) && !/^(using|powered by|made with|built with)\b/i.test(l.label || '')).map((l) => ({ ...l, label: labelFor(l) }));
+  for (const l of site0.social.other) if (!otherLinks.some((o) => o.href.replace(/\/+$/, '').toLowerCase() === l.href.replace(/\/+$/, '').toLowerCase())) otherLinks.push(l);
+  const footer = (content.site.footer || '').trim();
   const site = normalizeSite({
-    source: { url, importedAt, seconds: Math.round((Date.now() - started) / 1000) },
-    account: { name, bio },
+    // (The address the crawl reached, www. or not: the one the original answers at.)
+    source: { url: crawl.origin ? crawl.origin.replace(/\/?$/, '/') : url, typed: url, importedAt, seconds: Math.round((Date.now() - started) / 1000) },
+    account: { name, bio, location: locationIn(footer, name), footer },
     site: { design: designFrom(theme, bio), look, order: home },
     sections, projects, works, pages, home,
-    links: { email, other: (content.site.links || []).filter((l) => !/(^|\.)(format\.com|squarespace\.com|cargo\.site|cargocollective\.com|wix\.com|webflow\.(com|io)|myportfolio\.com|adobe\.com)/i.test(safeHost(l.href)) && !/^(using|powered by|made with|built with)\b/i.test(l.label || '')).map((l) => ({ ...l, label: labelFor(l) })) },
+    links: { email: email || site0.social.email, other: otherLinks },
+    homeSections: site0.homeSections, menu: site0.menu, labels: site0.labels,
     notes,
   });
   site.source.seconds = Math.round((Date.now() - started) / 1000);
@@ -566,9 +633,25 @@ if (main) {
     return buildTheme(run);
   });
   const site = await step('convert to Portable', () => convert(theme));
+  // The site as its own code, in their look (src/build/): an agent writes it, checks decide.
+  // Behind IMPORT_BUILD=1 until it has been tried on many sites; then the only way.
+  const built = (process.env.IMPORT_BUILD === '1' || args.includes('--build')) && useModel ? await step('build their site', async () => {
+    const { buildSite } = await import('./build/agent.mjs');
+    const work = path.join(run, 'build');
+    const r = await buildSite({ siteDir: out, workDir: work, liveUrl: site.source.url, budgetUsd: Number(process.env.IMPORT_BUILD_MAX_USD || 15), onStep: (s) => console.log(`  ${s}`) })
+      .catch((e) => ({ ok: false, error: String(e.message || e), costUsd: 0 }));
+    if (process.env.IMPORT_SPEND_FILE && r.costUsd) appendFileSync(process.env.IMPORT_SPEND_FILE, `${r.costUsd.toFixed(6)}\n`);
+    await rm(path.join(run, 'theme'), { recursive: true, force: true });
+    if (r.themeDir) await cp(r.themeDir, path.join(run, 'theme'), { recursive: true });
+    else await mkdir(path.join(run, 'theme'), { recursive: true });
+    const record = { ok: r.ok, costUsd: r.costUsd, seconds: r.seconds, tries: r.tries, failures: r.checks?.failures || [], error: r.error };
+    await writeFile(path.join(run, 'theme', 'build.json'), JSON.stringify(record, null, 1));
+    console.log(r.ok ? `  built in ${r.seconds}s for $${r.costUsd}` : `  the build didn't pass its checks: ${(record.failures[0] || record.error || '').slice(0, 200)}`);
+    return record;
+  }) : null;
   // Their own pages, as templates the data fills (src/template/). When the copy doesn't come out
   // close to the original, or fails, the site is drawn in Portable's rebuild of their look instead.
-  const copy = await step('copy their site', async () => {
+  const copy = built?.ok ? null : await step('copy their site', async () => {
     const { buildTemplates } = await import('./template/build.mjs');
     try { return await buildTemplates(run); }
     catch (e) { console.log(`  copy failed: ${e.message}; using the rebuild`); return null; }
@@ -578,6 +661,13 @@ if (main) {
   // The site as the artist will get it, for them to check before going on.
   await step('draw the preview', async () => {
     await rm(path.join(out, 'look'), { recursive: true, force: true });
+    if (built?.ok) {
+      const { renderSite, makeRelative } = await import('./build/render.mjs');
+      await renderSite({ siteDir: out, themeDir: path.join(run, 'theme'), outDir: path.join(out, 'look'), media: false });
+      await makeRelative(path.join(out, 'look'));
+      console.log('  design: their site, built as code');
+      return;
+    }
     if (copy?.check?.ok) {
       const { writeSite, closeBrowser } = await import('./template/render.mjs');
       await writeSite(path.join(run, 'template'), site, path.join(out, 'look'));

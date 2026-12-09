@@ -25,16 +25,33 @@
  * exhibition, a commission. `works` is their order on that page.
  * @typedef {{
  *   id: string, title: string, year: string, section: string | null,
- *   statement: string[], details: { label: string, value: string }[],
+ *   statement: string[], statementHtml?: string[], details: { label: string, value: string }[],
  *   cover: string | null, works: string[], hidden: boolean, sourceUrl: string,
+ *   links?: { text: string, href: string }[],
  * }} Project
  *
  * A category in the original menu or filters ("Painting", "Print").
  * @typedef {{ id: string, title: string }} Section
  *
- * About, CV, Contact and the like.
- * @typedef {{ type: 'heading' | 'text' | 'list' | 'links', text?: string, title?: string, items?: { text: string, href?: string, note?: string }[] }} Block
- * @typedef {{ id: string, title: string, blocks: Block[] }} Page
+ * About, CV, Contact and the like. A text block keeps its words in `text`
+ * (plain, for anything that only reads words) and, when the original set some
+ * of them in bold, italics or as links, the same words as `html`: only <b>,
+ * <i>, <br> and <a href> (to the web, an address, or a path on the site), see
+ * cleanHtml. A picture on the page is an image block, copied into media/.
+ * @typedef {{
+ *   type: 'heading' | 'text' | 'list' | 'links' | 'image',
+ *   text?: string, html?: string, title?: string,
+ *   items?: { text: string, href?: string, note?: string }[],
+ *   uri?: string, width?: number, height?: number, alt?: string, caption?: string,
+ * }} Block
+ * `sourceUrl` is the page's address on the original site.
+ * @typedef {{ id: string, title: string, blocks: Block[], sourceUrl: string }} Page
+ *
+ * The original's menu, entry by entry in its order. `kind` says where an entry
+ * goes: home, a project, a text page, a section of the index, a link off the
+ * site (`href`), or a label with no link of its own that heads a folder
+ * (`children`, one level deep: "Galleries" over its projects).
+ * @typedef {{ label: string, kind: 'home' | 'project' | 'page' | 'section' | 'link' | 'label', id?: string, href?: string, children?: MenuItem[] }} MenuItem
  *
  * The look of the artist's previous site, measured on import, so their work can
  * be drawn the way they had it. Kept apart from the work: the same site can be
@@ -68,14 +85,25 @@
  *
  * @typedef {{
  *   version: 1,
- *   source: { url: string, importedAt: string, seconds: number },
- *   account: { name: string, bio: string },
+ *   source: { url: string, typed?: string, importedAt: string, seconds: number },
+ *   account: { name: string, bio: string, location?: string, footer?: string },
  *   site: { design: object, look: Look | null, order: string[] | null },
  *   sections: Section[], projects: Project[], works: Work[], pages: Page[],
  *   links: { email: string, other: { label: string, href: string }[] },
  *   home: string[],
+ *   homeSections: Block[],
+ *   menu: MenuItem[],
+ *   labels: Record<string, string>,
  *   notes: string[],
  * }} PortableSite
+ *
+ * `source.url` is the address the import actually reached (www. or not, after
+ * redirects); `source.typed` what the artist typed, when different.
+ * `homeSections` are the home page's own words and pictures in order (a
+ * headline, an introduction, "Behind the canvas"), not the works.
+ * `labels` are the fixed words the site shows around the work, by key:
+ * previous, next, back, close, share, footer, and other short lines every page
+ * repeats (keyed by their words), so a theme never has to hold them.
  *
  * `site.order` lists project ids and loose work ids in the order the original
  * showed them on its index; `home` is the same list (kept apart so the apps
@@ -232,19 +260,97 @@ export function normalizeLook(l, ids = {}) {
 const SAFE_URI = /^(media\/[\w.-]+|https:\/\/[^\s"'<>]+)$/;
 const SAFE_HREF = /^(https?:|mailto:|tel:)/i;
 
+// A link inside text: to the web, an address, or a path on the site itself.
+const SAFE_LINK = (h) => typeof h === 'string' && h.length <= 500 && (SAFE_HREF.test(h) || /^\/(?!\/)[^\s"'<>]*$/.test(h));
+const escText = (t) => t.replace(/&(?!(#\d{1,6}|#x[0-9a-f]{1,6}|[a-z]{2,10});)/gi, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+/**
+ * Words with some of them in bold, italics or links: only <b>, <i>, <br> and
+ * <a href> survive (<strong> and <em> become <b> and <i>), every tag is closed,
+ * and a link can only go to the web, an address, or a path on the site.
+ */
+export function cleanHtml(s, max = 12000) {
+  const src = String(s ?? '').slice(0, max);
+  let out = '';
+  const open = [];
+  const MAP = { b: 'b', strong: 'b', i: 'i', em: 'i', a: 'a' };
+  for (const m of src.matchAll(/<\s*(\/?)\s*([a-z0-9]+)([^>]*)>|([^<]+)|(<)/gi)) {
+    if (m[4] != null) { out += escText(m[4]); continue; }
+    if (m[5] != null) { out += '&lt;'; continue; }
+    const tag = m[2].toLowerCase();
+    if (tag === 'br') { out += '<br>'; continue; }
+    const t = MAP[tag];
+    if (!t) continue;
+    if (m[1]) {
+      const at = open.lastIndexOf(t);
+      if (at < 0) continue;
+      while (open.length > at) out += `</${open.pop()}>`;
+      continue;
+    }
+    if (open.length >= 6) continue;
+    if (t === 'a') {
+      const href = (m[3].match(/href\s*=\s*"([^"]*)"/i) || m[3].match(/href\s*=\s*'([^']*)'/i) || [])[1]?.replace(/&amp;/g, '&');
+      if (!SAFE_LINK(href) || open.includes('a')) continue;
+      out += `<a href="${escText(href)}">`;
+    } else out += `<${t}>`;
+    open.push(t);
+  }
+  while (open.length) out += `</${open.pop()}>`;
+  return out.trim();
+}
+
 /** A text page's blocks: known kinds only, and links that can only go somewhere real. */
 export function normalizeBlocks(blocks) {
   const out = [];
   for (const b of Array.isArray(blocks) ? blocks.slice(0, 400) : []) {
     if (b?.type === 'heading' || b?.type === 'text') {
       const text = b.type === 'heading' ? cleanText(b.text, 200) : cleanPara(b.text, 8000);
-      if (text) out.push({ type: b.type, text });
+      // (Formatting only where it adds something: html that says no more than the words is left out.)
+      const html = b.html ? cleanHtml(b.html) : '';
+      if (text) out.push({ type: b.type, text, ...(html && /<(b|i|a)\b/.test(html) ? { html } : {}) });
     } else if (b?.type === 'list' || b?.type === 'links') {
       const items = (Array.isArray(b.items) ? b.items.slice(0, 500) : [])
-        .map((it) => ({ text: cleanText(it?.text, 500), ...(SAFE_HREF.test(it?.href || '') && it.href.length <= 500 ? { href: it.href } : {}), ...(it?.note ? { note: cleanText(it.note, 200) } : {}) }))
+        .map((it) => ({ text: cleanText(it?.text, 500), ...(SAFE_LINK(it?.href) ? { href: it.href } : {}), ...(it?.note ? { note: cleanText(it.note, 200) } : {}) }))
         .filter((it) => it.text);
       if (items.length) out.push({ type: b.type, ...(b.title ? { title: cleanText(b.title, 120) } : {}), items });
+    } else if (b?.type === 'image' && SAFE_URI.test(b.uri || '')) {
+      out.push({ type: 'image', uri: b.uri, width: clampInt(b.width, 1, 10000, 0), height: clampInt(b.height, 1, 10000, 0), alt: cleanText(b.alt, 200), caption: cleanPara(b.caption, 1000) });
     }
+  }
+  return out;
+}
+
+/** The original's menu: entries that go somewhere that exists, folders one level deep. */
+export function normalizeMenu(list, ids = {}, depth = 0) {
+  const { projects = new Set(), pages = new Set(), sections = new Set() } = ids;
+  const out = [];
+  for (const m of Array.isArray(list) ? list.slice(0, 60) : []) {
+    const label = cleanText(m?.label, 60);
+    if (!label) continue;
+    const children = depth === 0 && Array.isArray(m.children) ? normalizeMenu(m.children, ids, 1) : [];
+    let it = null;
+    switch (m.kind) {
+      case 'home': it = { label, kind: 'home' }; break;
+      case 'project': if (projects.has(m.id)) it = { label, kind: 'project', id: m.id }; break;
+      case 'page': if (pages.has(m.id)) it = { label, kind: 'page', id: m.id }; break;
+      case 'section': if (sections.has(m.id)) it = { label, kind: 'section', id: m.id }; break;
+      case 'link': if (SAFE_HREF.test(m.href || '') && m.href.length <= 500) it = { label, kind: 'link', href: m.href }; break;
+      case 'label': if (children.length || depth === 0) it = { label, kind: 'label' }; break;
+      default: break;
+    }
+    if (!it) continue;
+    if (children.length) it.children = children;
+    out.push(it);
+  }
+  return out;
+}
+
+/** Fixed words by key ("next", "footer", "late-evening-of-the-eighth"). */
+export function normalizeLabels(l) {
+  const out = {};
+  for (const [k, v] of Object.entries(l && typeof l === 'object' ? l : {}).slice(0, 60)) {
+    const text = cleanPara(v, 300);
+    if (/^[a-z0-9][a-z0-9-]{0,39}$/.test(k) && text) out[k] = text;
   }
   return out;
 }
@@ -283,28 +389,36 @@ export function normalizeSite(s) {
       id: String(p.id), title: cleanText(p.title, 120) || 'Untitled', year: cleanText(p.year, 20),
       section: sectionIds.has(p.section) ? p.section : null,
       statement: (p.statement || []).map((t) => cleanPara(t, 4000)).filter(Boolean),
+      // (The same paragraphs with their links and emphasis, '' where there is none; see cleanHtml.)
+      ...(Array.isArray(p.statementHtml) && p.statementHtml.some(Boolean) ? { statementHtml: (p.statement || []).filter((t) => cleanPara(t, 4000)).map((t, i) => { const h = cleanHtml(p.statementHtml[(p.statement || []).indexOf(t)] || ''); return /<(b|i|a)\b/.test(h) ? h : ''; }) } : {}),
       details: (p.details || []).filter((d) => d?.label && d?.value).map((d) => ({ label: cleanText(d.label, 60), value: cleanText(d.value, 300) })),
       cover: list.includes(p.cover) ? p.cover : list[0] || null,
       works: list,
       ...(Array.isArray(p.groups) && p.groups.length >= 2 ? { groups: p.groups.map((g) => ({ title: cleanText(g.title, 80), works: (g.works || []).filter((id) => list.includes(id)) })).filter((g) => g.works.length) } : {}),
       hidden: !!p.hidden, sourceUrl: p.sourceUrl || '',
+      ...(Array.isArray(p.links) && p.links.length ? { links: p.links.filter((l) => /^(https?:|mailto:)/.test(l?.href || '') && l.href.length <= 500 && cleanText(l.text, 120)).slice(0, 20).map((l) => ({ text: cleanText(l.text, 120), href: l.href })) } : {}),
     });
   }
   for (const w of works) if (w.project && !projectIds.has(w.project)) w.project = null;
   const known = (id) => projectIds.has(id) || workIds.has(id);
   const home = [...new Set((s.home || []).filter(known))];
   const order = s.site?.order ? [...new Set(s.site.order.filter(known))] : null;
-  const pages = (s.pages || []).filter((p) => p?.id).map((p) => ({ id: String(p.id), title: cleanText(p.title, 60) || 'About', blocks: normalizeBlocks(p.blocks) })).filter((p) => p.blocks.length);
-  const look = normalizeLook(s.site?.look, { projects: projectIds, works: workIds, pages: new Set(pages.map((p) => p.id)), sections: sectionIds });
+  const pages = (s.pages || []).filter((p) => p?.id).map((p) => ({ id: String(p.id), title: cleanText(p.title, 60) || 'About', blocks: normalizeBlocks(p.blocks), sourceUrl: /^https?:\/\//.test(p.sourceUrl || '') ? String(p.sourceUrl).slice(0, 500) : '' })).filter((p) => p.blocks.length);
+  const pageIds = new Set(pages.map((p) => p.id));
+  const look = normalizeLook(s.site?.look, { projects: projectIds, works: workIds, pages: pageIds, sections: sectionIds });
   return {
     version: 1,
-    source: { url: s.source?.url || '', importedAt: s.source?.importedAt || new Date().toISOString(), seconds: s.source?.seconds || 0 },
-    account: { name: cleanText(s.account?.name, 80), bio: cleanPara(s.account?.bio, 2000) },
+    source: { url: s.source?.url || '', ...(s.source?.typed && s.source.typed !== s.source.url ? { typed: String(s.source.typed).slice(0, 500) } : {}), importedAt: s.source?.importedAt || new Date().toISOString(), seconds: s.source?.seconds || 0 },
+    account: { name: cleanText(s.account?.name, 80), bio: cleanPara(s.account?.bio, 2000),
+      ...(cleanText(s.account?.location, 120) ? { location: cleanText(s.account.location, 120) } : {}), ...(cleanPara(s.account?.footer, 500) ? { footer: cleanPara(s.account.footer, 500) } : {}) },
     site: { design: normalizeDesign(s.site?.design || {}), look, order },
     sections, projects, works,
     pages,
     links: { email: cleanText(s.links?.email, 120), other: (s.links?.other || []).filter((l) => /^https?:/.test(l?.href || '')).map((l) => ({ label: cleanText(l.label, 40), href: l.href })) },
     home,
+    homeSections: normalizeBlocks(s.homeSections),
+    menu: normalizeMenu(s.menu, { projects: projectIds, pages: pageIds, sections: sectionIds }),
+    labels: normalizeLabels(s.labels),
     notes: (s.notes || []).map((n) => cleanText(n, 400)).filter(Boolean),
   };
 }

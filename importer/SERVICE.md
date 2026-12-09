@@ -47,6 +47,12 @@ What an import becomes once the artist keeps it (`src/sites.mjs`). Kept in `SITE
 | `GET /sites/:slug/media/<file>` | One picture. |
 | `GET /sites/:slug/draft/<page>` | The working copy drawn, for the studio's preview. |
 | `GET /s/:slug/<page>` | **The live site. Needs no token.** |
+| `POST /sites/:slug/ask` `{path, message, rect, viewport, scrollY, elements}` | "Select an area, say what to change", for a site drawn as its own code (`meta.design: "code"`). `rect` is the box the artist drew in the page's CSS pixels, `viewport` their screen, `elements` the page elements under the box (with their `data-pt-*` marks). Answers `202 {id}`; `409` while another change runs; `429` over the day's spend (`ASK_DAILY_USD`). |
+| `GET /sites/:slug/ask/:id` | `{status: running \| done \| failed, step, summary, changed, costUsd, error}`. Poll every second. `summary` is the note to show the artist. |
+| `POST /sites/:slug/undo` | Puts back `site.json` and the site's code as they were before the last change or save. `409` when there's nothing to undo. |
+| `GET /sites/:slug/history` | The last 20 changes and saves: `{at, kind: ask \| save, message, summary, costUsd}`. |
+
+A site drawn as its own code keeps it in `theme/` (written by `src/build/`, see `src/build/BRIEF.md`). The theme runs in a sandbox (`src/build/render.mjs`: a separate Node process with no network, no environment and access only to the site's folders). Its links are made relative when served under a path.
 
 A job:
 
@@ -75,7 +81,10 @@ step; the key in it is the job id signed with the service token.
 | `ANTHROPIC_API_KEY` | none | The model. Paste the bare key, without quote marks. `GET /health` says `"model": "ok"` when the key works, `"rejected (401)"` when it doesn't. A rejected key doesn't stop imports: they quietly keep the layout-only structure. |
 | `IMPORT_MAX_USD` | 3 | Model spend cap per import. Once reached, the remaining pages keep the layout-only draft. |
 | `MAX_CONCURRENT` | 2 | Imports at once. |
-| `IMPORT_TIMEOUT_MIN` | 20 | Longer imports are stopped. |
+| `IMPORT_TIMEOUT_MIN` | 20 (50 with `IMPORT_BUILD`) | Longer imports are stopped. |
+| `IMPORT_BUILD` | off | `1`: the import's last step has an agent build the site as its own code in the artist's look (`src/build/`). A build that passes its checks makes the site `design: "code"`; otherwise the copy or rebuild is used as before. |
+| `IMPORT_BUILD_MAX_USD` | 15 | Spend cap for that build. |
+| `ASK_DAILY_USD` | 2 | What one site can spend a day on asked-for changes. |
 | `IMPORTS_PER_DAY` | 200 | Imports started in a day (UTC), all told. Over it, `POST /imports` answers `429`. `0` = no limit. |
 | `IMPORTS_PER_VISITOR_HOUR` | 6 | Imports one visitor can start in an hour. The visitor is the `x-portable-visitor` header (the app's proxy should set it to the browser's address), else `by`, else the caller's address. |
 | `MAX_QUEUED` | 20 | Imports waiting to start. Over it, `POST /imports` answers `429`. |
@@ -87,6 +96,7 @@ step; the key in it is the job id signed with the service token.
 - Imports only reach public addresses (`src/netguard.mjs`). This covers the address submitted, every redirect, and every request the page makes, all checked against the address actually connected to. Private networks, localhost and cloud metadata are refused. `IMPORT_ALLOW_PRIVATE=1` turns this off for local development only.
 - Stopping an import, a timeout, or shutting the service down ends the whole import: importer, crawler and browser.
 - Model calls running in parallel count against the spend cap before they are billed.
+- A site's own code is written by an AI after reading someone else's website, so it never runs in the service's process: it draws pages in a sandboxed Node process (no network, no child processes, no environment, its own folders only, 20 s). The building agent has no shell: it reads its working folder, writes only the theme, and reaches the original site only through the builder's own tools.
 
 ## Test
 

@@ -104,6 +104,29 @@ function pageContent(dom) {
     const taken = new Set([...used].map((k) => cands[k]));
     texts = texts.filter((t) => !taken.has(t));
   }
+  // A slideshow's own order, from its first slide (the crawl may leave it on another).
+  if (gallery === 'slideshow' && dom.slideOrder?.length >= 2) {
+    const at = new Map(dom.slideOrder.map((src, i) => [imageKey(src), i]));
+    const first = media.findIndex((m) => at.has(m.key));
+    if (first >= 0) {
+      const head = media.slice(0, first), rest = media.slice(first);
+      rest.sort((a, b) => (at.has(a.key) ? at.get(a.key) : 1e6) - (at.has(b.key) ? at.get(b.key) : 1e6));
+      media.splice(0, media.length, ...head, ...rest);
+    }
+  }
+  // Words a slideshow or a lightbox showed beside each picture, read while the crawl stepped
+  // through it (crawl.mjs): by picture where the addresses match, else in order when the counts do.
+  if (dom.slideCaptions?.length) {
+    // (A slide's number, "3" or "3 / 12", is not part of its caption.)
+    const clean = (t) => String(t || '').split('\n').map((l) => l.trim()).filter((l) => l && !/^\(?\d{1,3}(\s*(\/|of)\s*\d{1,3})?\)?$/i.test(l)).join('\n');
+    const caps = dom.slideCaptions.map((c) => ({ key: imageKey(c.src), caption: clean(c.caption) })).filter((c) => c.caption);
+    const images = media.filter((m) => m.kind === 'image');
+    let matched = 0;
+    for (const m of images) { const c = caps.find((x) => x.key === m.key); if (c && !m.caption) { m.caption = c.caption; matched++; } }
+    if (!matched && caps.length >= 2 && Math.abs(caps.length - images.length) <= 1) images.forEach((m, i) => { if (caps[i] && !m.caption) m.caption = caps[i].caption; });
+    const said = new Set(caps.map((c) => c.caption));
+    texts = texts.filter((t) => !said.has(t.text.trim()));
+  }
   // Stacks and rows: words set directly under a picture are that picture's
   // caption (title, medium, size), when at least two pictures have them.
   if (gallery !== 'slideshow') {
