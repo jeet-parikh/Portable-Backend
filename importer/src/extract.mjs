@@ -104,6 +104,29 @@ function pageContent(dom) {
     const taken = new Set([...used].map((k) => cands[k]));
     texts = texts.filter((t) => !taken.has(t));
   }
+  // A slideshow's own order, from its first slide (the crawl may leave it on another).
+  if (gallery === 'slideshow' && dom.slideOrder?.length >= 2) {
+    const at = new Map(dom.slideOrder.map((src, i) => [imageKey(src), i]));
+    const first = media.findIndex((m) => at.has(m.key));
+    if (first >= 0) {
+      const head = media.slice(0, first), rest = media.slice(first);
+      rest.sort((a, b) => (at.has(a.key) ? at.get(a.key) : 1e6) - (at.has(b.key) ? at.get(b.key) : 1e6));
+      media.splice(0, media.length, ...head, ...rest);
+    }
+  }
+  // Words a slideshow or a lightbox showed beside each picture, read while the crawl stepped
+  // through it (crawl.mjs): by picture where the addresses match, else in order when the counts do.
+  if (dom.slideCaptions?.length) {
+    // (A slide's number, "3" or "3 / 12", is not part of its caption.)
+    const clean = (t) => String(t || '').split('\n').map((l) => l.trim()).filter((l) => l && !/^\(?\d{1,3}(\s*(\/|of)\s*\d{1,3})?\)?$/i.test(l)).join('\n');
+    const caps = dom.slideCaptions.map((c) => ({ key: imageKey(c.src), caption: clean(c.caption) })).filter((c) => c.caption);
+    const images = media.filter((m) => m.kind === 'image');
+    let matched = 0;
+    for (const m of images) { const c = caps.find((x) => x.key === m.key); if (c && !m.caption) { m.caption = c.caption; matched++; } }
+    if (!matched && caps.length >= 2 && Math.abs(caps.length - images.length) <= 1) images.forEach((m, i) => { if (caps[i] && !m.caption) m.caption = caps[i].caption; });
+    const said = new Set(caps.map((c) => c.caption));
+    texts = texts.filter((t) => !said.has(t.text.trim()));
+  }
   // Stacks and rows: words set directly under a picture are that picture's
   // caption (title, medium, size), when at least two pictures have them.
   if (gallery !== 'slideshow') {
@@ -562,8 +585,14 @@ async function prepare() {
     const navLike = new Set([...from].filter(([, v]) => pages.length >= 4 && v.length >= pages.length * 0.7).map(([k]) => k));
     await writeFile(path.join(extractDir, 'reach.json'), JSON.stringify({ menu: [...new Set([...menuIds, ...navLike])], home: [...homeLinkIds], homeMedia: pageContent(homeDom).media.map((m) => m.key) }));
     const real = pages.filter((p) => !p.synthetic);
+    // A page the home page shows by name without linking it (some sites link only a caption, or
+    // open their projects by script): its title, before the site's name, is one of the home page's texts.
+    const squash = (s) => String(s || '').toLowerCase().replace(/[’']/g, '').replace(/\s+/g, ' ').trim();
+    const homeTexts = new Set(homeDom.nodes.filter((n) => n.text && !n.hidden).map((n) => squash(n.text)));
+    const namedOnHome = (p) => { const t = squash(String(p.title || '').split(/\s+[—–|-]\s+/)[0]); return t.length >= 3 && homeTexts.has(t) && t !== squash(homeDom.title); };
     const line = (p) => {
       const src = [menuIds.has(p.id) || navLike.has(p.id) ? 'menu' : null, homeLinkIds.has(p.id) ? 'home page' : null, ...(from.get(p.id) || []).filter((x) => !navLike.has(p.id)).slice(0, 4)].filter(Boolean);
+      if (!src.length && namedOnHome(p)) src.push('not linked, but the home page shows its title');
       const words = p.texts.map((t) => t.text).join(' / ').replace(/\s+/g, ' ').slice(0, 180);
       return `- ${p.id} | ${decodeURI(new URL(p.url).pathname)} | title: ${JSON.stringify(p.title || '')}${p.heading ? ` | heading: ${JSON.stringify(p.heading)}` : ''} | ${p.media.filter((m) => m.kind === 'image').length} pictures${p.media.some((m) => m.kind !== 'image') ? `, ${p.media.filter((m) => m.kind !== 'image').length} videos` : ''} | linked from: ${src.length ? src.join(', ') : 'nothing (only in the sitemap)'} | words: ${JSON.stringify(words)}`;
     };
@@ -650,7 +679,7 @@ const PLAN_SCHEMA = {
         'services: selling something other than the artworks: courses, classes, workshops, tours, coaching, booking, commission request forms, design or web services for others, a podcast.',
         'legal: privacy, terms, imprint, shipping, returns. placeholder: builder template or demo content (lorem ipsum, "example project", "your title here"), an empty or test page. other: none of these.',
       ].join(' ') },
-      portfolio: { type: 'boolean', description: 'True when visitors reach this page from the menu (folders and dropdowns included), from the home page, or from a works index the menu leads to. False for pages nothing visible links to (only in the sitemap), old or hidden copies, and drafts.' },
+      portfolio: { type: 'boolean', description: 'True when visitors reach this page from the menu (folders and dropdowns included), from the home page, or from a works index the menu leads to, or when the home page shows its title. False for pages nothing visible links to (only in the sitemap), old or hidden copies, and drafts.' },
       duplicateOf: { type: 'string', description: 'When this page repeats another listed page (an older copy, "copy-of-…", "-1"/"-old" variants, the same artwork under a second address), that page\'s id; else empty.' },
     } } },
     notes: { type: 'string', description: 'Anything unclear, briefly.' },
@@ -667,7 +696,7 @@ const BATCH_SCHEMA = {
 
 async function model() {
   const inputs = (await readdir(extractDir)).filter((f) => f.endsWith('.input.md')).sort();
-  let cost = 0;
+  let cost = 0, failed = 0, firstError = null;
   const queue = [...inputs];
   await Promise.all(Array.from({ length: 4 }, async () => {
     while (queue.length) {
@@ -688,10 +717,15 @@ async function model() {
         cost += costUsd;
         await writeFile(out, JSON.stringify(data, null, 1));
         console.log(`model: ${f} done`);
-      } catch (e) { console.log(`model: ${f} failed (${String(e.message).slice(0, 80)}); draft kept for it`); }
+      } catch (e) {
+        failed++; firstError ||= String(e.message).slice(0, 160);
+        console.log(`model: ${f} failed (${String(e.message).slice(0, 80)}); draft kept for it`);
+      }
     }
   }));
   console.log(`model: ${inputs.length} inputs, $${cost.toFixed(2)}`);
+  // For the import's log: this stage's own output isn't shown there.
+  await writeFile(path.join(extractDir, 'model-status.json'), JSON.stringify({ calls: inputs.length, failed, firstError }));
 }
 
 // ---------- assemble ----------

@@ -47,6 +47,9 @@ export function imageKey(src) {
   // Format: .../0,0,2077,2200,1600,2200/0-0-0/<picture id>/1/1/name.jpg?signature, one address per size.
   const format = src.match(/creatorcdn\.com\/.*\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/\d+\/\d+\/[^/?]+/);
   if (format) return `format:${format[1]}`;
+  // Pixpa: .../<signature>/rs:fit:2560:0/q:80/<the original's path, base64>, one address per size.
+  const pixpa = src.match(/pixpa\.com\/[^?]*\/([A-Za-z0-9_-]{24,}={0,2})(?:\.[a-z]+)?(?:\?|$)/);
+  if (pixpa) return `pixpa:${pixpa[1]}`;
   // Squarespace: the same picture with and without a size asked for.
   if (/squarespace-cdn\.com/.test(src)) return src.split('?')[0].replace(/^https?:/, '');
   return src.split('?')[0];

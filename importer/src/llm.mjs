@@ -29,6 +29,17 @@ export const hasApiKey = () => !!(process.env.ANTHROPIC_API_KEY || process.env.A
 const MODELS = { sonnet: 'claude-sonnet-5-5', haiku: 'claude-haiku-5-5' };
 let client;
 
+/** Whether the model can be reached with this key: 'ok', 'no key', or 'rejected (<status>)'. Costs nothing. */
+export async function checkModel() {
+  if (!hasApiKey()) return 'no key';
+  try {
+    const { default: Anthropic } = await import('@anthropic-ai/sdk');
+    client ||= new Anthropic();
+    await client.models.list({ limit: 1 });
+    return 'ok';
+  } catch (e) { return `rejected (${e.status || String(e.message).slice(0, 60)})`; }
+}
+
 async function extractJsonApi({ prompt, schema, system, model }) {
   const { default: Anthropic } = await import('@anthropic-ai/sdk');
   client ||= new Anthropic();

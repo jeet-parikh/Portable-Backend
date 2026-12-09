@@ -248,7 +248,11 @@ function snapshotDom() {
     if (consumed.has(el)) continue;
     // Text of this element. Inline formatting children (italics, bold, links)
     // are folded into the sentence they belong to; block children report their own.
-    const hasOwn = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
+    // (A heading or paragraph made only of styled spans, "<h1><span>Painting</span> <em>light</em>…</h1>",
+    // is one sentence too: its words are its own when every child is inline.)
+    const kids = [...el.childNodes];
+    const hasOwn = kids.some((n) => n.nodeType === 3 && n.textContent.trim())
+      || (kids.some((n) => n.nodeType === 1) && /^(P|H[1-6]|LI|BLOCKQUOTE|FIGCAPTION|DT|DD|TD|TH)$/.test(el.tagName) && kids.every((n) => n.nodeType === 3 || n.nodeType === 8 || (n.nodeType === 1 && (n.tagName === 'BR' || isInline(n)))) && (el.textContent || '').trim().length > 0);
     const runs = [];
     const read = (node) => [...node.childNodes].map((n) => {
       if (n.nodeType === 3) return n.textContent.replace(/\s+/g, ' ');
@@ -435,6 +439,10 @@ function snapshotDom() {
     nodes,
     boxes,
     links: [...links],
+    // What a slideshow or lightbox showed beside each picture, read while stepping through it.
+    slideCaptions: window.__ptSlideCaptions || [],
+    // The order a slideshow showed its pictures in, from the first: the page may be left on another slide.
+    slideOrder: (window.__ptSlides || []).map((p) => p.src),
     menu: (() => {
       // The menu as written, folders and dropdowns included: entries that only show on
       // hover or click are in the page, switched off. Labels without a link (a folder's
@@ -614,6 +622,68 @@ function installPageTools() {
       }
       return out;
     },
+    // The words on show now outside the menu and footer: what a slideshow or a
+    // lightbox shows beside its picture is among them.
+    shownTexts() {
+      const out = [];
+      for (const e of deepAll()) {
+        if (!e.childNodes || ![...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim())) continue;
+        if (e.closest('nav, header, footer, [role="navigation"], script, style, button')) continue;
+        const r = e.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2 || r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) continue;
+        const cs = getComputedStyle(e);
+        if (cs.visibility === 'hidden' || cs.display === 'none' || Number(cs.opacity) < 0.2) continue;
+        const t = (e.innerText || '').replace(/[ \t]+/g, ' ').trim();
+        if (t && t.length <= 400 && !out.includes(t)) out.push(t);
+      }
+      return out;
+    },
+    // The largest picture on show now: the one a slideshow or a lightbox is showing.
+    leadPicture() {
+      let best = null, area = 0;
+      for (const p of this.shownPictures()) {
+        const el = [...document.images].find((i) => (i.currentSrc || i.src) && new URL(i.__ptSrc || i.currentSrc || i.src, location.href).href === p.src);
+        const r = el?.getBoundingClientRect();
+        const a = r ? r.width * r.height : 0;
+        if (a > area) { area = a; best = p.src; }
+      }
+      return best;
+    },
+    // A gallery whose pictures carry no words on the page, where clicking one may open it large over
+    // the page with its caption (a lightbox). Marks the first picture to click; null when there is none.
+    lightboxCandidate() {
+      const imgs = [...document.images].filter((e) => { const r = e.getBoundingClientRect(); const cs = getComputedStyle(e); return r.width >= 150 && r.height >= 100 && cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.3 && !e.closest('header, nav, footer'); });
+      if (imgs.length < 3) return null;
+      const top = Math.min(...imgs.map((e) => e.getBoundingClientRect().top + scrollY));
+      // (Words under the pictures already: their captions are on the page.)
+      const words = this.shownTexts.call(this).length;
+      const under = [...document.querySelectorAll('p, span, div, h1, h2, h3, h4, figcaption')].filter((e) => [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim()) && !e.closest('header, nav, footer') && e.getBoundingClientRect().top + scrollY > top && e.getBoundingClientRect().height > 2).length;
+      if (under >= imgs.length * 0.5) return null;
+      const first = imgs.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top || a.getBoundingClientRect().left - b.getBoundingClientRect().left)[0];
+      first.setAttribute('data-pt-open', '1');
+      return { count: imgs.length, words };
+    },
+    // A picture shown large over the page: a fixed layer across most of the screen holding a wide picture
+    // (its height may still be 0 while it loads). Returns that picture's address, or null.
+    lightboxPicture() {
+      for (const e of deepAll()) {
+        const cs = getComputedStyle(e);
+        if (cs.position !== 'fixed' || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) < 0.3) continue;
+        const r = e.getBoundingClientRect();
+        if (r.width < innerWidth * 0.6 || r.height < innerHeight * 0.6) continue;
+        // (While the crawl leaves pictures unloaded, the picture may have no size yet: the first such one counts.)
+        let best = null, w = -1;
+        for (const i of e.querySelectorAll('img')) {
+          const b = i.getBoundingClientRect(), ics = getComputedStyle(i);
+          if ((b.width > 0 && b.width < 250) || b.right < 0 || b.left > innerWidth || ics.visibility === 'hidden' || ics.display === 'none' || Number(ics.opacity) < 0.3 || i.closest('header, nav')) continue;
+          const u = i.__ptSrc || (i.currentSrc && !i.currentSrc.startsWith('data:') ? i.currentSrc : '') || i.getAttribute('data-src') || i.getAttribute('src') || '';
+          if (u && !u.startsWith('data:') && b.width > w) { w = b.width; best = new URL(u, location.href).href; }
+        }
+        if (best) return best;
+      }
+      return null;
+    },
+    lightboxShowing() { return !!this.lightboxPicture(); },
     // Fixed headers would repeat in every tile; hide them after the first one.
     hideFixed() {
       const vw = innerWidth * innerHeight;
@@ -966,7 +1036,10 @@ async function captureContent(browser, url, dir) {
         const start = page.url();
         const seen = new Map();
         const note = (list) => { for (const p of list) if (!seen.has(p.src)) seen.set(p.src, p); };
+        const steps = [];
+        const look = async () => { const r = await page.evaluate(() => ({ lead: window.__pt.leadPicture(), texts: window.__pt.shownTexts() })).catch(() => null); if (r?.lead) steps.push(r); };
         note(await page.evaluate(() => window.__pt.shownPictures()));
+        await look();
         const limit = Math.min(show.total ? show.total + 1 : 40, 60);
         let still = 0;
         for (let i = 0; i < limit && still < 3; i++) {
@@ -976,10 +1049,45 @@ async function captureContent(browser, url, dir) {
           await page.waitForTimeout(450);
           await page.evaluate(() => window.__pt.imagesReady(800));
           note(await page.evaluate(() => window.__pt.shownPictures()));
+          await look();
           still = seen.size === before ? still + 1 : 0;
         }
         if (page.url().split('#')[0] !== start.split('#')[0]) await page.goto(start, { waitUntil: 'domcontentloaded', timeout: 45000 }).then(() => page.waitForTimeout(1500)).catch(() => {});
-        else await page.evaluate((list) => { window.__ptSlides = list; }, [...seen.values()]);
+        else await page.evaluate(([list, caps]) => { window.__ptSlides = list; window.__ptSlideCaptions = caps; }, [[...seen.values()], captionsOf(steps)]);
+      } else {
+        // A lightbox: open the first picture, read what shows beside each one, step on with the arrow key, close.
+        const lb = await page.evaluate(() => window.__pt.lightboxCandidate()).catch(() => null);
+        if (lb) {
+          const start = page.url();
+          const before = await page.evaluate(() => window.__pt.shownTexts()).catch(() => []);
+          const opened = await page.click('[data-pt-open]', { timeout: 1500, force: true }).then(() => true, () => false);
+          await page.waitForTimeout(900);
+          // (Some lightboxes give each picture an address of its own without leaving the page: that is fine.)
+          if (opened && await page.evaluate(() => window.__pt?.lightboxShowing()).catch(() => false)) {
+            const steps = [];
+            const t0 = Date.now();
+            let same = 0;
+            for (let i = 0; i < Math.min(lb.count + 1, 60) && Date.now() - t0 < 25000 && same < 2; i++) {
+              const r = await page.evaluate(() => ({ lead: window.__pt.lightboxPicture(), texts: window.__pt.shownTexts() })).catch(() => null);
+              if (!r?.lead) break;
+              if (steps.some((x) => x.lead === r.lead)) { same++; if (steps[0].lead === r.lead) break; } else { same = 0; steps.push(r); }
+              await page.keyboard.press('ArrowRight').catch(() => {});
+              await page.waitForTimeout(450);
+            }
+            await page.keyboard.press('Escape').catch(() => {});
+            const caps = captionsOf(steps, before);
+            mark(`lightbox(${steps.length} pictures, ${caps.length} captions)`);
+            await page.waitForTimeout(400);
+            // (A lightbox that will not close, or one that changed the address, is left by loading the page again.)
+            if (await page.evaluate(() => window.__pt.lightboxShowing()).catch(() => true)) {
+              await page.goto(start, { waitUntil: 'domcontentloaded', timeout: 45000 }).then(() => page.waitForTimeout(1500)).catch(() => {});
+              await page.evaluate(() => window.__pt?.imagesReady?.(1500)).catch(() => {});
+            }
+            await page.evaluate((caps) => { window.__ptSlideCaptions = caps; }, caps).catch(() => {});
+          } else if (opened && page.url().split('#')[0] !== start.split('#')[0]) {
+            await page.goto(start, { waitUntil: 'domcontentloaded', timeout: 45000 }).then(() => page.waitForTimeout(1500)).catch(() => {});
+          } else await page.keyboard.press('Escape').catch(() => {});
+        }
       }
     }
     // Headers that hide while scrolling need a moment to come back.
@@ -995,6 +1103,25 @@ async function captureContent(browser, url, dir) {
   } finally {
     await page.close().catch(() => {});
   }
+}
+
+// Each step of a slideshow or lightbox: the picture showing and the words showing. Its caption is
+// what shows with it and not with most of the others (nor before it opened): counters and controls aside.
+function captionsOf(steps, before = []) {
+  if (steps.length < 2) return [];
+  const count = new Map();
+  for (const s of steps) for (const t of new Set(s.texts)) count.set(t, (count.get(t) || 0) + 1);
+  const common = (t) => count.get(t) >= Math.max(2, steps.length * 0.6);
+  const CONTROL = /^(\(?\d+(\s*(\/|of)\s*\d+)?\)?|previous|prev|next|close|share|×|✕|←|→|‹|›|<|>|\+|-|zoom|fullscreen|download|buy|add to cart|enquire|inquire)$|previous\s*\/\s*next/i;
+  const out = [];
+  for (const s of steps) {
+    const own = s.texts.filter((t) => !common(t) && !before.includes(t) && !CONTROL.test(t.trim()));
+    // (Words inside other words on show are counted once.)
+    const lines = own.filter((t) => !own.some((o) => o !== t && o.includes(t)));
+    const caption = lines.join('\n').slice(0, 600);
+    if (caption && !out.some((o) => o.src === s.lead)) out.push({ src: s.lead, caption });
+  }
+  return out;
 }
 
 async function capturePage(browser, url, mode = 'full') {
@@ -1024,7 +1151,9 @@ const BULK_CAP = 6;
 function familyOf(u) {
   const segs = decodeURI(new URL(u).pathname).split('/').filter(Boolean);
   if (segs.length < 2) return null;
-  // "/shop/p/item", "/blog/2020/5/1/post", "/product-page/item"
+  // "/shop/p/item", "/blog/2020/5/1/post", "/product-page/item"; Squarespace shops
+  // of any name keep their items under "/<shop>/p/<item>"
+  if (segs[1] === 'p' || /^(shop|store)-/i.test(segs[0])) return segs[0];
   const i = segs.slice(0, 2).findIndex((x) => BULK.test(x));
   return i >= 0 ? segs.slice(0, i + 1).join('/') : null;
 }
@@ -1129,7 +1258,7 @@ async function main() {
     if (fast) pickSamples();
   }
   await Promise.all(Array.from({ length: concurrency }, worker));
-  await browser.close();
+  await Promise.race([browser.close(), new Promise((r) => setTimeout(r, 3000))]);
 
   // Map each resized image to its full-resolution original. Originals can be
   // 20 MB each, so they are fetched later, only for images the rebuild uses.
@@ -1179,4 +1308,5 @@ if (args.includes('--layout')) {
   await Promise.race([browser.close(), new Promise((r) => setTimeout(r, 3000))]);
   console.log(`layout: ${done.filter(Boolean).length}/${done.length} pages in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
   process.exit(0);
-} else main().catch((e) => { console.error(e); process.exit(1); });
+// Done is done: a page's leftover timer or open connection mustn't keep the import waiting.
+} else main().then(() => process.exit(0), (e) => { console.error(e); process.exit(1); });

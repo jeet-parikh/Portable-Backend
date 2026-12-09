@@ -59,19 +59,30 @@ try {
     check((await api('POST', '/imports', { url, owner: true })).status === 400, `refuses ${url}`);
   check((await api('GET', '/imports/0123456789abcdef')).status === 404, 'an unknown import is 404');
   check((await api('GET', '/imports/../../etc')).status === 404, 'a path for an id is 404');
+  const health = (await api('GET', '/health', undefined, {})).json;
+  await sleep(1500); // the key is checked at start
+  const model = (await api('GET', '/health', undefined, {})).json?.model;
+  check(process.env.ANTHROPIC_API_KEY ? model === 'ok' : model === 'no key', 'health says whether the model key works', model || JSON.stringify(health));
 
   // ---------- one full import ----------
   console.log('a full import');
   const { json: job } = await api('POST', '/imports', { url: SITE, owner: true, by: 'test-user' });
   check(job?.status === 'running', 'it starts at once', job?.status);
-  const { json: queued } = await api('POST', '/imports', { url: SITE, owner: true });
+  const { json: again } = await api('POST', '/imports', { url: SITE, owner: true });
+  check(again?.id === job.id, 'the same site again is the same import', again?.status);
+  const { json: queued } = await api('POST', '/imports', { url: 'https://example.com/', owner: true });
   check(queued?.status === 'queued', 'a second one waits its turn (1 at once)', queued?.status);
   check((await api('GET', `/imports/${job.id}/site`)).status === 409, 'the site is not served before it is done');
   check((await api('DELETE', `/imports/${queued.id}`)).json?.status === 'stopped', 'a waiting import can be stopped');
   const seen = new Set();
   const done = await until(api, job.id, (j) => { if (j.step) seen.add(j.step); return finished(j); });
+  if (!process.env.ANTHROPIC_API_KEY) {
+    // Every site is built by the model: without it the import ends, saying why.
+    check(done.status === 'failed' && /needs the model/.test(done.detail || ''), 'without the model, the import fails and says why', done.status);
+    console.log('  skip  the rest of the full import (no ANTHROPIC_API_KEY)');
+  } else {
   check(done.status === 'done', 'it finishes', `${done.status} in ${done.seconds}s, $${done.costUsd}`);
-  check(seen.size >= 2, 'progress moves through the steps', [...seen].join(' > '));
+  check(seen.has('build their site'), 'progress moves through the steps, to building the site', [...seen].join(' > '));
   check(done.counts?.works > 0 && done.counts?.projects > 0, 'it finds works and projects', JSON.stringify(done.counts));
   check(done.by === 'test-user', 'it keeps who asked');
   const site = await api('GET', `/imports/${job.id}/site`);
@@ -85,7 +96,26 @@ try {
   check(pic && (await fetch(s.B + done.previewUrl.replace('look/index.html', pic))).status === 200, 'the preview\'s pictures load');
   check((await fetch(s.B + done.previewUrl.replace(/-[0-9a-f]{32}\//, '-' + '0'.repeat(32) + '/'))).status === 404, 'a forged preview link is 404');
   check((await fetch(s.B + done.previewUrl.replace('look/index.html', 'look/..%2F..%2Fjob.json'))).status === 404, 'the preview cannot reach other files');
+  }
   check((await api('GET', '/imports')).json?.length === 2, 'the list shows both imports');
+
+  // ---------- limits on starting ----------
+  console.log('limits on starting');
+  {
+    const l = await startService({ MAX_CONCURRENT: '1', IMPORTS_PER_VISITOR_HOUR: '2', MAX_QUEUED: '2' }, path.join(root, 'l'));
+    const as = (who) => ({ authorization: `Bearer ${TOKEN}`, 'x-portable-visitor': who });
+    const go = (url, who) => l.api('POST', '/imports', { url, owner: true }, as(who));
+    const a = await go('https://example.com/', 'v1');
+    check(a.status === 202, 'a first import starts', a.status);
+    check((await go('https://example.org/', 'v1')).status === 202, 'a second from the same visitor starts');
+    const third = await go('https://example.net/', 'v1');
+    check(third.status === 429 && /hour/.test(third.json?.error || ''), 'a third within the hour is refused', `${third.status} ${third.json?.error}`);
+    check((await go('https://example.net/', 'v2')).status === 202, 'another visitor can still start one');
+    const busy = await go('https://example.edu/', 'v3');
+    check(busy.status === 429 && /busy/.test(busy.json?.error || ''), 'too many waiting is refused', `${busy.status} ${busy.json?.error}`);
+    for (const j of (await l.api('GET', '/imports')).json || []) await l.api('DELETE', `/imports/${j.id}`);
+    await l.stop();
+  }
 
   // ---------- stopping ----------
   console.log('stopping');
@@ -107,8 +137,10 @@ try {
   const s2 = await startService({}, path.join(root, 'a'));
   const after = (await s2.api('GET', `/imports/${cut.id}`)).json;
   check(after?.status === 'failed' && /restarted/.test(after.error), 'after a restart it says the import was cut short', after?.status);
-  check((await s2.api('GET', `/imports/${job.id}`)).json?.status === 'done', 'finished imports survive a restart');
-  check((await s2.api('GET', `/imports/${job.id}/site`)).status === 200, 'and are still served');
+  if (process.env.ANTHROPIC_API_KEY) {
+    check((await s2.api('GET', `/imports/${job.id}`)).json?.status === 'done', 'finished imports survive a restart');
+    check((await s2.api('GET', `/imports/${job.id}/site`)).status === 200, 'and are still served');
+  } else check((await s2.api('GET', `/imports/${job.id}`)).json?.status === 'failed', 'ended imports survive a restart');
   await s2.stop();
 
   // ---------- limits ----------
