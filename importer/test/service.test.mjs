@@ -76,8 +76,13 @@ try {
   check((await api('DELETE', `/imports/${queued.id}`)).json?.status === 'stopped', 'a waiting import can be stopped');
   const seen = new Set();
   const done = await until(api, job.id, (j) => { if (j.step) seen.add(j.step); return finished(j); });
+  if (!process.env.ANTHROPIC_API_KEY) {
+    // Every site is built by the model: without it the import ends, saying why.
+    check(done.status === 'failed' && /needs the model/.test(done.detail || ''), 'without the model, the import fails and says why', done.status);
+    console.log('  skip  the rest of the full import (no ANTHROPIC_API_KEY)');
+  } else {
   check(done.status === 'done', 'it finishes', `${done.status} in ${done.seconds}s, $${done.costUsd}`);
-  check(seen.size >= 2, 'progress moves through the steps', [...seen].join(' > '));
+  check(seen.has('build their site'), 'progress moves through the steps, to building the site', [...seen].join(' > '));
   check(done.counts?.works > 0 && done.counts?.projects > 0, 'it finds works and projects', JSON.stringify(done.counts));
   check(done.by === 'test-user', 'it keeps who asked');
   const site = await api('GET', `/imports/${job.id}/site`);
@@ -91,6 +96,7 @@ try {
   check(pic && (await fetch(s.B + done.previewUrl.replace('look/index.html', pic))).status === 200, 'the preview\'s pictures load');
   check((await fetch(s.B + done.previewUrl.replace(/-[0-9a-f]{32}\//, '-' + '0'.repeat(32) + '/'))).status === 404, 'a forged preview link is 404');
   check((await fetch(s.B + done.previewUrl.replace('look/index.html', 'look/..%2F..%2Fjob.json'))).status === 404, 'the preview cannot reach other files');
+  }
   check((await api('GET', '/imports')).json?.length === 2, 'the list shows both imports');
 
   // ---------- limits on starting ----------
@@ -131,8 +137,10 @@ try {
   const s2 = await startService({}, path.join(root, 'a'));
   const after = (await s2.api('GET', `/imports/${cut.id}`)).json;
   check(after?.status === 'failed' && /restarted/.test(after.error), 'after a restart it says the import was cut short', after?.status);
-  check((await s2.api('GET', `/imports/${job.id}`)).json?.status === 'done', 'finished imports survive a restart');
-  check((await s2.api('GET', `/imports/${job.id}/site`)).status === 200, 'and are still served');
+  if (process.env.ANTHROPIC_API_KEY) {
+    check((await s2.api('GET', `/imports/${job.id}`)).json?.status === 'done', 'finished imports survive a restart');
+    check((await s2.api('GET', `/imports/${job.id}/site`)).status === 200, 'and are still served');
+  } else check((await s2.api('GET', `/imports/${job.id}`)).json?.status === 'failed', 'ended imports survive a restart');
   await s2.stop();
 
   // ---------- limits ----------

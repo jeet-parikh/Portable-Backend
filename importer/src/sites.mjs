@@ -5,13 +5,11 @@
 //   site.json   the working copy the studio edits (Portable's format)
 //   meta.json   {slug, importId, owner, createdAt, updatedAt, publishedAt, pending}
 //   media/      every picture the site uses: the import's, and ones uploaded since
-//   theme/      the site's own code, written by the builder (src/build/) in the artist's look
-//               (meta.design "code"): render.mjs draws site.json into pages, in a sandbox
-//   template/   their own pages from the import, as templates the data fills (src/template/),
-//               when the copy came out close to the original (meta.design "copy"; going away)
-//   live/       the published site: live/site.json and its pages, drawn with theme/ ("code"),
-//               from template/ ("copy") or in Portable's rebuild of their look ("rebuild").
-//               Replaced whole on each publish. Phone pages, if any, are under live/_phone/.
+//   theme/      the site's own code, written by the builder (src/build/) in the artist's look:
+//               render.mjs draws site.json into pages, in a sandbox
+//   history/    the last changes and saves, for Undo
+//   live/       the published site: live/site.json and its pages, drawn with theme/.
+//               Replaced whole on each publish.
 //
 //   POST /sites                    {importId, slug, by}  make a site from a finished import
 //   GET  /sites?by=<user id>       the sites someone made
@@ -23,7 +21,7 @@
 //   GET  /sites/<slug>/media/<f>   one picture
 //   GET  /sites/<slug>/draft/<page>  the working copy drawn, for the studio's preview
 //   POST /sites/<slug>/ask          {path, message, rect, viewport, scrollY, elements}  "select an
-//                                   area, say what to change" (design "code"): 202 {id}
+//                                   area, say what to change": 202 {id}
 //   GET  /sites/<slug>/ask/<id>     {status: running|done|failed, step, summary, error, costUsd}
 //   POST /sites/<slug>/undo         puts back site.json and theme/ as before the last change or save
 //   GET  /sites/<slug>/history      the last changes: {at, kind, message, summary, costUsd}
@@ -37,8 +35,6 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import sharp from 'sharp';
 import { normalizeSite } from './portable-site.mjs';
-import { renderSite, lookCss } from './look/render.mjs';
-import { pageFile, renderPage, writeSite } from './template/render.mjs';
 import { renderSite as renderTheme, relativeLinks as relative } from './build/render.mjs';
 import { askChange } from './build/ask.mjs';
 import { serveDir } from './build/checks.mjs';
@@ -72,21 +68,16 @@ export function sitesFor({ dir, importSite }) {
     const found = await importSite(importId);
     if (!found) return { error: [404, 'That import isn’t finished or doesn’t exist.'] };
     if (!(await available(slug))) return { error: [409, 'That address is taken.'] };
+    if (!(await readJson(path.join(found.dir, '..', 'theme', 'build.json'), null))?.ok) return { error: [422, 'That import has no site built from it. Import it again.'] };
     const dir = home(slug);
     await mkdir(dir, { recursive: true });
     await cp(path.join(found.dir, 'media'), path.join(dir, 'media'), { recursive: true }).catch(() => mkdir(path.join(dir, 'media'), { recursive: true }));
     const site = normalizeSite(found.site);
     await writeFile(path.join(dir, 'site.json'), JSON.stringify(site));
-    // The site's own code, when the builder wrote one that passed its checks. Until the builder
-    // is the only way: their own pages, when the import's copy came out close to the original.
-    const built = await readJson(path.join(found.dir, '..', 'theme', 'build.json'), null);
-    const tdir = path.join(found.dir, '..', 'template');
-    const copy = built?.ok ? null : await readJson(path.join(tdir, 'index.json'), null);
-    const design = built?.ok ? 'code' : copy?.check?.ok ? 'copy' : 'rebuild';
-    if (design === 'code') await cp(path.join(found.dir, '..', 'theme'), path.join(dir, 'theme'), { recursive: true });
-    if (design === 'copy') await cp(tdir, path.join(dir, 'template'), { recursive: true });
+    // The site's own code, as the import built it.
+    await cp(path.join(found.dir, '..', 'theme'), path.join(dir, 'theme'), { recursive: true });
     const now = Date.now();
-    const meta = { slug, importId, url: site.source.url, owner: by || null, design, createdAt: now, updatedAt: now, publishedAt: null, pending: [] };
+    const meta = { slug, importId, url: site.source.url, owner: by || null, design: 'code', createdAt: now, updatedAt: now, publishedAt: null, pending: [] };
     await saveMeta(meta);
     // A new site goes live as it was imported, so the address works straight away.
     await publish(slug);
@@ -103,7 +94,7 @@ export function sitesFor({ dir, importSite }) {
     return locked(slug, async () => {
       const meta = await metaOf(slug);
       if (!meta) return null;
-      if (meta.design === 'code') await snapshot(slug, { kind: 'save' });
+      await snapshot(slug, { kind: 'save' });
       const site = normalizeSite(body.site || {});
       // Every picture must be one this site has.
       const have = new Set(await readdir(path.join(home(slug), 'media')).catch(() => []));
@@ -129,11 +120,6 @@ export function sitesFor({ dir, importSite }) {
     return { uri: `media/${name}`, width: out.info.width, height: out.info.height };
   }
 
-  async function draw(site, mediaBase) {
-    if (!site.site.look) throw new Error('This site has no look of its own yet.');
-    return renderSite(site, { mediaBase, css: await lookCss() }).files;
-  }
-
   async function publish(slug) {
     return locked(slug, async () => {
       const meta = await metaOf(slug);
@@ -141,13 +127,7 @@ export function sitesFor({ dir, importSite }) {
       const site = await readJson(path.join(home(slug), 'site.json'));
       // Drawn to the side, then swapped in, so visitors never see half a site.
       const next = path.join(home(slug), `live.${randomBytes(4).toString('hex')}`);
-      if (meta.design === 'code') await renderTheme({ siteDir: home(slug), themeDir: path.join(home(slug), 'theme'), outDir: next, media: false });
-      else if (meta.design === 'copy') await writeSite(path.join(home(slug), 'template'), site, next);
-      else {
-        const files = await draw(site, 'media/');
-        await mkdir(next, { recursive: true });
-        for (const [name, html] of Object.entries(files)) await writeFile(path.join(next, name), html);
-      }
+      await renderTheme({ siteDir: home(slug), themeDir: path.join(home(slug), 'theme'), outDir: next, media: false });
       await writeFile(path.join(next, 'site.json'), JSON.stringify(site));
       const old = path.join(home(slug), `old.${randomBytes(4).toString('hex')}`);
       await rename(path.join(home(slug), 'live'), old).catch(() => {});
@@ -224,7 +204,7 @@ export function sitesFor({ dir, importSite }) {
   const asks = new Map(); // id -> {slug, status, step, summary, error, costUsd, at}
   async function startAsk(slug, body) {
     const meta = await metaOf(slug);
-    if (meta.design !== 'code') return { error: [409, 'This site can’t be changed this way yet.'] };
+    if (!(await stat(path.join(home(slug), 'theme', 'render.mjs')).catch(() => null))) return { error: [409, 'This site can’t be changed this way.'] };
     if ([...asks.values()].some((a) => a.slug === slug && a.status === 'running')) return { error: [409, 'Another change is still being made.'] };
     const today = new Date().toISOString().slice(0, 10);
     if (meta.spend?.day === today && meta.spend.usd >= ASK_DAILY_USD) return { error: [429, 'That’s all the changes for today. You can make more tomorrow.'] };
@@ -301,12 +281,8 @@ export function sitesFor({ dir, importSite }) {
     // /s/<slug> -> /s/<slug>/ so the pages' relative links resolve.
     if (parts.length === 2 && !req.url.split('?')[0].endsWith('/')) { res.writeHead(301, { location: `/s/${slug}/` }); return res.end(); }
     if (parts[2] === 'media') { const f = within(path.join(home(slug), 'media'), parts.slice(3).join('/')); return f ? sendFile(res, f, 'public, max-age=31536000, immutable') : fail(res, 404, 'not found'); }
-    const meta = await metaOf(slug);
-    if (meta?.design === 'code') return serveCode(req, res, path.join(home(slug), 'live'), parts.slice(2));
-    const rest = await pageFile(path.join(home(slug), 'live'), parts.slice(2).join('/') + (req.url.split('?')[0].endsWith('/') && parts.length > 2 ? '/' : ''), req.headers['user-agent']);
-    const f = within(path.join(home(slug), 'live'), rest);
-    if (!f || f.endsWith('site.json')) return fail(res, 404, 'not found');
-    return sendFile(res, f);
+    if (!(await metaOf(slug))) return fail(res, 404, 'not found');
+    return serveCode(req, res, path.join(home(slug), 'live'), parts.slice(2));
   }
 
   /** The token-holding API: everything under /sites. */
@@ -366,27 +342,16 @@ export function sitesFor({ dir, importSite }) {
       return f ? sendFile(res, f, 'private, max-age=31536000, immutable') : fail(res, 404, 'not found');
     }
     if (parts[2] === 'draft' && req.method === 'GET') {
-      // Drawn fresh each time: the studio shows edits as soon as they're saved.
-      const meta = await metaOf(slug);
-      if (meta.design === 'copy') return serveDraftCopy(req, res, slug, parts, url);
-      if (meta.design === 'code') {
-        if (parts.length === 3 && !url.pathname.endsWith('/')) { res.writeHead(301, { location: `${url.pathname}/` }); return res.end(); }
-        const rest = parts.slice(3);
-        if (rest[0] === 'media') { const f = within(path.join(home(slug), 'media'), rest.slice(1).join('/')); return f ? sendFile(res, f, 'private, max-age=31536000, immutable') : fail(res, 404, 'not found'); }
-        // Drawn fresh for each page, so the studio shows edits as soon as they're saved.
-        const out = path.join(home(slug), '.draft');
-        if (rest[0] !== '_theme') {
-          try { await locked(slug, () => renderTheme({ siteDir: home(slug), themeDir: path.join(home(slug), 'theme'), outDir: out, media: false })); }
-          catch (e) { return send(res, 422, `<p style="font:14px system-ui;padding:24px">${String(e.message).replace(/</g, '&lt;')}</p>`, 'text/html; charset=utf-8'); }
-        }
-        return serveCode(req, res, out, rest);
-      }
-      const name = parts.slice(3).join('/') || 'index.html';
       if (parts.length === 3 && !url.pathname.endsWith('/')) { res.writeHead(301, { location: `${url.pathname}/` }); return res.end(); }
-      let files;
-      try { files = await draw(await readJson(path.join(home(slug), 'site.json')), '../media/'); }
-      catch (e) { return send(res, 422, `<p style="font:14px system-ui;padding:24px">${String(e.message).replace(/</g, '&lt;')}</p>`, 'text/html; charset=utf-8'); }
-      return files[name] ? send(res, 200, files[name], 'text/html; charset=utf-8') : fail(res, 404, 'not found');
+      const rest = parts.slice(3);
+      if (rest[0] === 'media') { const f = within(path.join(home(slug), 'media'), rest.slice(1).join('/')); return f ? sendFile(res, f, 'private, max-age=31536000, immutable') : fail(res, 404, 'not found'); }
+      // Drawn fresh for each page, so the studio shows edits as soon as they're saved.
+      const out = path.join(home(slug), '.draft');
+      if (rest[0] !== '_theme') {
+        try { await locked(slug, () => renderTheme({ siteDir: home(slug), themeDir: path.join(home(slug), 'theme'), outDir: out, media: false })); }
+        catch (e) { return send(res, 422, `<p style="font:14px system-ui;padding:24px">${String(e.message).replace(/</g, '&lt;')}</p>`, 'text/html; charset=utf-8'); }
+      }
+      return serveCode(req, res, out, rest);
     }
     return fail(res, 404, 'not found');
   }
@@ -408,23 +373,6 @@ export function sitesFor({ dir, importSite }) {
     if (text == null) return fail(res, 404, 'not found');
     const depth = rest.length - (asked.endsWith('/') || !rest.length ? 0 : 1);
     return send(res, 200, relative(text, depth), TYPES[ext]);
-  }
-
-  /** The draft of a copied site: GET /sites/<slug>/draft/<page path>/ fills that page's template now. */
-  async function serveDraftCopy(req, res, slug, parts, url) {
-    const tdir = path.join(home(slug), 'template');
-    const rest = parts.slice(3);
-    if (rest[0] === 'media') { const f = within(path.join(home(slug), 'media'), rest.slice(1).join('/')); return f ? sendFile(res, f, 'private, max-age=31536000, immutable') : fail(res, 404, 'not found'); }
-    if (rest[0] === '_portable') { const f = within(path.join(tdir, 'shared', '_portable'), rest.slice(1).join('/')); return f ? sendFile(res, f, 'private, max-age=3600') : fail(res, 404, 'not found'); }
-    // Pages are folders: /about -> /about/ so the page's relative links resolve.
-    if (rest.at(-1) === 'index.html') rest.pop();
-    else if (!url.pathname.endsWith('/')) { res.writeHead(301, { location: `${url.pathname}/` }); return res.end(); }
-    const key = '/' + rest.map((p) => decodeURIComponent(p)).join('/');
-    const phone = /iPhone|iPod|Android.+Mobile|Mobile Safari|Windows Phone/i.test(req.headers['user-agent'] || '');
-    let html;
-    try { html = await renderPage(tdir, await readJson(path.join(home(slug), 'site.json')), { key, device: phone ? 'phone' : 'desk' }); }
-    catch (e) { return send(res, 422, `<p style="font:14px system-ui;padding:24px">${String(e.message).replace(/</g, '&lt;')}</p>`, 'text/html; charset=utf-8'); }
-    return html ? send(res, 200, html, 'text/html; charset=utf-8') : fail(res, 404, 'not found');
   }
 
   return { serve, servePublic, publish, read };

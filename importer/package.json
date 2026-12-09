@@ -4,11 +4,7 @@
   "type": "module",
   "scripts": {
     "import": "node src/portable.mjs",
-    "copy": "node src/clone.mjs",
-    "check": "node src/clone-deadcheck.mjs",
-    "bench": "node src/clone-bench.mjs",
-    "audit": "node src/clone-audit.mjs",
-    "interact": "node src/clone-interact.mjs"
+    "test": "node test/service.test.mjs"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.337",

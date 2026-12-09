@@ -10,7 +10,7 @@
 //   GET    /imports/:id/site   site.json (when done)
 //   GET    /imports/:id/media/<file>     a copied picture
 //   GET    /imports/:id/files[/<path>]   what the import left behind, in any state (for finding faults)
-//   GET    /preview/<key>/look/<page>    the rebuilt site in its own look; the
+//   GET    /preview/<key>/look/<page>    the site as built, in their look; the
 //          job's previewUrl gives the link, which needs no token, so it can
 //          sit in an <iframe>
 //   DELETE /imports/:id        stop a queued or running import
@@ -25,9 +25,8 @@
 //   DATA_DIR            where imports are kept (./data/imports)
 //   MAX_CONCURRENT      imports at once (2; each runs its own browser)
 //   IMPORT_MAX_USD      model spend cap per import (3)
-//   IMPORT_TIMEOUT_MIN  an import still running after this is stopped (20; 50 with IMPORT_BUILD)
-//   IMPORT_BUILD        1: build each site as its own code in their look (src/build/), checked
-//   IMPORT_BUILD_MAX_USD  spend cap for that build (15)
+//   IMPORT_TIMEOUT_MIN  an import still running after this is stopped (45)
+//   IMPORT_BUILD_MAX_USD  spend cap for building the site as its own code (15)
 //   IMPORTS_PER_DAY, IMPORTS_PER_VISITOR_HOUR, MAX_QUEUED   limits on starting imports (200, 6, 20; 0 = none)
 //   ANTHROPIC_API_KEY   the model; without it imports use the layout-only draft
 //   SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY   also store results in Supabase
@@ -41,7 +40,6 @@ import { access, mkdir, readFile, readdir, writeFile, stat } from 'node:fs/promi
 import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pageFile } from './template/render.mjs';
 import { storageFor } from './storage.mjs';
 import { isPublicHost } from './netguard.mjs';
 import { sitesFor } from './sites.mjs';
@@ -54,7 +52,7 @@ const PORT = Number(process.env.PORT || 8080);
 const DATA = path.resolve(process.env.DATA_DIR || path.join(here, '..', 'data', 'imports'));
 const MAX_CONCURRENT = Math.max(1, Number(process.env.MAX_CONCURRENT || 2));
 const MAX_USD = Number(process.env.IMPORT_MAX_USD || 3);
-const TIMEOUT_MS = Number(process.env.IMPORT_TIMEOUT_MIN || (process.env.IMPORT_BUILD === '1' ? 50 : 20)) * 60000;
+const TIMEOUT_MS = Number(process.env.IMPORT_TIMEOUT_MIN || 45) * 60000;
 if (!TOKEN && HOST !== '127.0.0.1') { console.error('SERVICE_TOKEN is required when the service is reachable from outside this machine.'); process.exit(1); }
 
 const exists = (f) => access(f).then(() => true, () => false);
@@ -144,8 +142,7 @@ function pump() {
 
 // The importer prints "✓ <step>  12.3s" as each step ends; the step under way
 // is the next one in this list.
-const BUILD = process.env.IMPORT_BUILD === '1'; // each site built as its own code (src/build/)
-const STEPS = ['read every page', 'sort into projects and pages', 'measure the design', 'convert to Portable', ...(BUILD ? ['build their site'] : []), 'copy their site', 'draw the preview'];
+const STEPS = ['read every page', 'sort into projects and pages', 'measure the design', 'convert to Portable', 'build their site'];
 // An import is a tree of processes (importer, crawler, Chromium). Each runs in
 // its own process group so stopping it stops all of them.
 function stopTree(child) {
@@ -209,6 +206,7 @@ function start(job) {
       job.detail = log.trim().split('\n').slice(-3).join('\n');
     } else {
       job.status = 'failed';
+      if (/Couldn't build the site/.test(log)) job.error = 'We read your site but couldn’t build it this time. Try the import again.';
       job.error ||= `The import failed${signal ? ` (${signal})` : ''}.`;
       job.detail = log.trim().split('\n').slice(-6).join('\n');
     }
@@ -304,11 +302,12 @@ createServer(async (req, res) => {
       if (!id || jobs.get(id)?.status !== 'done') return fail(res, 404, 'not found');
       // The pages link each other and their pictures (../media/) relatively.
       const site = path.join(dirOf(id), 'portable');
+      // The built site's pages are folders (about/index.html) linking each other relatively.
       let area = { look: 'look', media: 'media' }[parts[2]];
-      let rel = parts.slice(3).join('/') + (u.pathname.endsWith('/') && parts.length > 3 ? '/' : '');
-      // A copied site (template/) links its pictures as look/media/ and its pages as folders, with phone pages beside them.
+      let rel = parts.slice(3).join('/');
       if (area === 'look' && parts[3] === 'media') { area = 'media'; rel = parts.slice(4).join('/'); }
-      else if (area === 'look') rel = await pageFile(path.join(site, 'look'), rel, req.headers['user-agent']);
+      else if (area === 'look' && (!rel || rel.endsWith('/') || u.pathname.endsWith('/'))) rel = path.join(rel, 'index.html');
+      else if (area === 'look' && !path.extname(rel)) { res.writeHead(301, { location: `${parts.at(-1)}/` }); return res.end(); }
       const f = area && rel && within(path.join(site, area), rel);
       return f ? sendFile(res, f) : fail(res, 404, 'not found');
     }

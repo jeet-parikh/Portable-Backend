@@ -9,8 +9,10 @@
 // 4. convert   into Portable's model (portable-site.mjs): projects of works,
 //              captions split into title / year / size / material, pictures
 //              saved at up to 2000px
+// 5. build     an agent writes the site as its own code in their look (src/build/)
 //
-// Writes <out>/portable/site.json and <out>/portable/media/*. Without model
+// Writes <out>/portable/site.json and <out>/portable/media/*, the site's code in <out>/theme/
+// (with build.json) and its pages, drawn, in <out>/portable/look/. Without model
 // access (or with --no-model) step 2 uses the layout-only draft and captions
 // are split by pattern.
 
@@ -633,53 +635,33 @@ if (main) {
     return buildTheme(run);
   });
   const site = await step('convert to Portable', () => convert(theme));
-  // The site as its own code, in their look (src/build/): an agent writes it, checks decide.
-  // Behind IMPORT_BUILD=1 until it has been tried on many sites; then the only way.
-  const built = (process.env.IMPORT_BUILD === '1' || args.includes('--build')) && useModel ? await step('build their site', async () => {
+  // The site as its own code, in their look (src/build/): an agent writes it from site.json,
+  // looking at the original; checks send it back to fix what's wrong (3 tries). A theme that draws
+  // the site is used even if some checks still fail: the artist touches it up by asking. One that
+  // can't draw the site at all fails the import.
+  if (!useModel) throw new Error('Building the site needs the model (ANTHROPIC_API_KEY), which is unavailable.');
+  await step('build their site', async () => {
     const { buildSite } = await import('./build/agent.mjs');
-    const work = path.join(run, 'build');
-    const r = await buildSite({ siteDir: out, workDir: work, liveUrl: site.source.url, budgetUsd: Number(process.env.IMPORT_BUILD_MAX_USD || 15), onStep: (s) => console.log(`  ${s}`) })
+    const { renderSite, makeRelative } = await import('./build/render.mjs');
+    const r = await buildSite({ siteDir: out, workDir: path.join(run, 'build'), liveUrl: site.source.url, budgetUsd: Number(process.env.IMPORT_BUILD_MAX_USD || 15), onStep: (s) => console.log(`  ${s}`) })
       .catch((e) => ({ ok: false, error: String(e.message || e), costUsd: 0 }));
     if (process.env.IMPORT_SPEND_FILE && r.costUsd) appendFileSync(process.env.IMPORT_SPEND_FILE, `${r.costUsd.toFixed(6)}\n`);
     await rm(path.join(run, 'theme'), { recursive: true, force: true });
     if (r.themeDir) await cp(r.themeDir, path.join(run, 'theme'), { recursive: true });
-    else await mkdir(path.join(run, 'theme'), { recursive: true });
-    const record = { ok: r.ok, costUsd: r.costUsd, seconds: r.seconds, tries: r.tries, failures: r.checks?.failures || [], error: r.error };
-    await writeFile(path.join(run, 'theme', 'build.json'), JSON.stringify(record, null, 1));
-    console.log(r.ok ? `  built in ${r.seconds}s for $${r.costUsd}` : `  the build didn't pass its checks: ${(record.failures[0] || record.error || '').slice(0, 200)}`);
-    return record;
-  }) : null;
-  // Their own pages, as templates the data fills (src/template/). When the copy doesn't come out
-  // close to the original, or fails, the site is drawn in Portable's rebuild of their look instead.
-  const copy = built?.ok ? null : await step('copy their site', async () => {
-    const { buildTemplates } = await import('./template/build.mjs');
-    try { return await buildTemplates(run); }
-    catch (e) { console.log(`  copy failed: ${e.message}; using the rebuild`); return null; }
-    // The check draws pages in a shared browser; left open, it keeps the import from ever exiting.
-    finally { await (await import('./template/render.mjs')).closeBrowser(); }
-  });
-  // The site as the artist will get it, for them to check before going on.
-  await step('draw the preview', async () => {
+    // The preview the artist checks before going on, drawn by the theme as the live site will be.
     await rm(path.join(out, 'look'), { recursive: true, force: true });
-    if (built?.ok) {
-      const { renderSite, makeRelative } = await import('./build/render.mjs');
-      await renderSite({ siteDir: out, themeDir: path.join(run, 'theme'), outDir: path.join(out, 'look'), media: false });
-      await makeRelative(path.join(out, 'look'));
-      console.log('  design: their site, built as code');
-      return;
+    let pages = 0, drawError = r.error || (r.themeDir ? null : 'no theme was written');
+    if (!drawError) {
+      try {
+        pages = (await renderSite({ siteDir: out, themeDir: path.join(run, 'theme'), outDir: path.join(out, 'look'), media: false })).pages?.length ?? 1;
+        await makeRelative(path.join(out, 'look'));
+      } catch (e) { drawError = e.message; }
     }
-    if (copy?.check?.ok) {
-      const { writeSite, closeBrowser } = await import('./template/render.mjs');
-      await writeSite(path.join(run, 'template'), site, path.join(out, 'look'));
-      await closeBrowser();
-      console.log('  design: their copied site');
-      return;
-    }
-    console.log(`  design: the rebuild${copy ? ` (the copy scored ${JSON.stringify(copy.check?.scores || {})})` : ''}`);
-    const { renderSite, lookCss } = await import('./look/render.mjs');
-    const { files } = renderSite(site, { mediaBase: '../media/', css: await lookCss() });
-    await mkdir(path.join(out, 'look'), { recursive: true });
-    for (const [name, html] of Object.entries(files)) await writeFile(path.join(out, 'look', name), html);
+    const record = { ok: !drawError && pages > 0, checksPassed: r.ok, costUsd: r.costUsd, seconds: r.seconds, tries: r.tries, failures: r.checks?.failures || [], error: drawError };
+    await mkdir(path.join(run, 'theme'), { recursive: true });
+    await writeFile(path.join(run, 'theme', 'build.json'), JSON.stringify(record, null, 1));
+    if (!record.ok) throw new Error(`Couldn't build the site: ${String(drawError || 'it draws no pages').slice(0, 300)}`);
+    console.log(`  built in ${r.seconds}s for $${r.costUsd}${r.ok ? '' : `; still open: ${record.failures.length} check(s), e.g. ${String(record.failures[0]).slice(0, 160)}`}`);
   });
   await writeFile(path.join(out, 'timings.json'), JSON.stringify({ url, seconds: site.source.seconds, costUsd: Math.round(spent() * 10000) / 10000, steps: timings }, null, 2));
 

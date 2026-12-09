@@ -62,6 +62,11 @@ without anyone touching it again, and stay clear enough for that AI to change la
    `field('page', pg.id, 'block.<i>')`, `field('account', null, 'name')`.
 6. **Escape all text** with `esc()`. `block.html` is already safe to insert as it is.
 7. **Desktop and phone**, like the original.
+8. **No shop.** Portable doesn't sell things (yet). Leave out carts and bag icons, item counts,
+   prices, "Buy", "Add to cart", "Shop" or "Store" links and buttons, checkout, newsletter sign-up
+   forms, cookie banners and site-builder badges, even when the original shows them. Keep the
+   space they took looking natural (the menu just has one item fewer). "Sold" notes in the
+   artist's own text are fine: they come from `site`.
 
 ## What "done" means
 
