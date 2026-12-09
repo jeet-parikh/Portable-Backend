@@ -60,7 +60,7 @@ A job:
 {
   "id": "b01f7946e80d0719", "url": "https://example.com/",
   "status": "queued | running | done | unreadable | failed | stopped",
-  "step": "read every page | sort into projects and pages | measure the design | convert to Portable",
+  "step": "read every page | sort into projects and pages | measure the design | convert to Portable | build their site",
   "steps": [{"step": "read every page", "seconds": 41.2}],
   "costUsd": 0.21, "capUsd": 3,
   "counts": {"projects": 9, "works": 30, "pages": 1, "sections": 0},
@@ -69,7 +69,7 @@ A job:
 }
 ```
 
-`previewUrl` (when `done`) is the rebuilt site in its own look. It needs no
+`previewUrl` (when `done`) is the site as built, in the artist's look. It needs no
 token, so it can go straight into an `<iframe>` for the "is this your site?"
 step; the key in it is the job id signed with the service token.
 
@@ -78,12 +78,11 @@ step; the key in it is the job id signed with the service token.
 | Variable | Default | |
 |---|---|---|
 | `SERVICE_TOKEN` | none | Required unless the service listens on 127.0.0.1 only. |
-| `ANTHROPIC_API_KEY` | none | The model. Paste the bare key, without quote marks. `GET /health` says `"model": "ok"` when the key works, `"rejected (401)"` when it doesn't. A rejected key doesn't stop imports: they quietly keep the layout-only structure. |
+| `ANTHROPIC_API_KEY` | none | The model. Every import needs it: the site is built by it. Paste the bare key, without quote marks. `GET /health` says `"model": "ok"` when the key works, `"rejected (401)"` when it doesn't. Without a working key, imports fail and say why. |
 | `IMPORT_MAX_USD` | 3 | Model spend cap per import. Once reached, the remaining pages keep the layout-only draft. |
 | `MAX_CONCURRENT` | 2 | Imports at once. |
-| `IMPORT_TIMEOUT_MIN` | 20 (50 with `IMPORT_BUILD`) | Longer imports are stopped. |
-| `IMPORT_BUILD` | off | `1`: the import's last step has an agent build the site as its own code in the artist's look (`src/build/`). A build that passes its checks makes the site `design: "code"`; otherwise the copy or rebuild is used as before. |
-| `IMPORT_BUILD_MAX_USD` | 15 | Spend cap for that build. |
+| `IMPORT_TIMEOUT_MIN` | 45 | Longer imports are stopped. Building the site takes 3–6 minutes of it. |
+| `IMPORT_BUILD_MAX_USD` | 15 | Spend cap for building the site as its own code (the import's last step, `src/build/`). Builds have cost $0.94–1.62. |
 | `ASK_DAILY_USD` | 2 | What one site can spend a day on asked-for changes. |
 | `IMPORTS_PER_DAY` | 200 | Imports started in a day (UTC), all told. Over it, `POST /imports` answers `429`. `0` = no limit. |
 | `IMPORTS_PER_VISITOR_HOUR` | 6 | Imports one visitor can start in an hour. The visitor is the `x-portable-visitor` header (the app's proxy should set it to the browser's address), else `by`, else the caller's address. |
@@ -104,7 +103,7 @@ step; the key in it is the job id signed with the service token.
 node test/service.test.mjs
 ```
 
-Takes about 3 minutes against real public sites. It starts its own copies of the service and covers requests, auth, a full import, stopping, restart, the timeout and the spend cap. With `ANTHROPIC_API_KEY` set it spends about $0.10.
+Takes about 3 minutes against real public sites (about 9 with a key). It starts its own copies of the service and covers requests, auth, a full import, stopping, restart, the timeout and the spend cap. With `ANTHROPIC_API_KEY` set it does one real import and build, about $1.60; without it, it checks that imports fail and say why.
 
 ## Deploy (Railway)
 
