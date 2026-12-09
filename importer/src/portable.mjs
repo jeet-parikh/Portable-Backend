@@ -717,6 +717,9 @@ if (main) {
     if (process.env.IMPORT_SPEND_FILE && r.costUsd) appendFileSync(process.env.IMPORT_SPEND_FILE, `${r.costUsd.toFixed(6)}\n`);
     await rm(path.join(run, 'theme'), { recursive: true, force: true });
     if (r.themeDir) await cp(r.themeDir, path.join(run, 'theme'), { recursive: true });
+    // The builder's working copies (three more copies of every picture: over 1 GB on a big site)
+    // are used by nothing after this. The reviews, screenshots and original captures stay.
+    for (const d of ['.check', 'media', 'out']) await rm(path.join(run, 'build', d), { recursive: true, force: true }).catch(() => {});
     // The preview the artist checks before going on, drawn by the theme as the live site will be.
     await rm(path.join(out, 'look'), { recursive: true, force: true });
     let pages = 0, drawError = r.error || (r.themeDir ? null : 'no theme was written');
