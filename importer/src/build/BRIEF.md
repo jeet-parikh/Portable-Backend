@@ -50,6 +50,11 @@ without anyone touching it again, and stay clear enough for that AI to change la
    `worksOf(project)`. Any number must work: 0, 1, 3, 40. A work added in the studio appears in the
    right place and looks like its neighbours. No per-item hand placement, no nth-child tuning. If the
    original places pictures by hand, find a rule that reproduces it (columns, sizes by aspect).
+   **Masonry** (columns of pictures of different heights): site builders put each picture, in
+   order, into the column that is shortest so far, so the first pictures run across the top row.
+   CSS `columns` fills top to bottom instead and puts them in a different order. Do the
+   shortest-column placement in `render.mjs` from each picture's `aspect(w)`, with one set of
+   columns for desktop and another for phone (show the right one with a media query).
 3. **Hidden things don't show**: always go through `worksOf`, `coverOf`, `homeProjects`.
 4. **Every project has a page** at `projectHref(p)`, including ones made in the studio (no
    `sourceUrl`; they live at `/<id>/`). Every text page at `pageHref(pg)`. Plus `/` for home.

@@ -82,7 +82,7 @@ step; the key in it is the job id signed with the service token.
 | `IMPORT_MAX_USD` | 3 | Model spend cap per import. Once reached, the remaining pages keep the layout-only draft. |
 | `MAX_CONCURRENT` | 2 | Imports at once. |
 | `IMPORT_TIMEOUT_MIN` | 45 | Longer imports are stopped. Building the site takes 3–6 minutes of it. |
-| `IMPORT_BUILD_MAX_USD` | 15 | Spend cap for building the site as its own code (the import's last step, `src/build/`). Builds have cost $0.94–1.62. |
+| `IMPORT_BUILD_MAX_USD` | 15 | Spend cap for building the site as its own code (the import's last step, `src/build/`). A build writes the site, fixes what the checks find, then has a reviewer compare it with the original page by page and fixes what it saw, up to two rounds. Builds have cost $3–5 and take 7–10 minutes. |
 | `ASK_DAILY_USD` | 2 | What one site can spend a day on asked-for changes. |
 | `IMPORTS_PER_DAY` | 200 | Imports started in a day (UTC), all told. Over it, `POST /imports` answers `429`. `0` = no limit. |
 | `IMPORTS_PER_VISITOR_HOUR` | 6 | Imports one visitor can start in an hour. The visitor is the `x-portable-visitor` header (the app's proxy should set it to the browser's address), else `by`, else the caller's address. |
@@ -103,7 +103,7 @@ step; the key in it is the job id signed with the service token.
 node test/service.test.mjs
 ```
 
-Takes about 3 minutes against real public sites (about 9 with a key). It starts its own copies of the service and covers requests, auth, a full import, stopping, restart, the timeout and the spend cap. With `ANTHROPIC_API_KEY` set it does one real import and build, about $1.60; without it, it checks that imports fail and say why.
+Takes about 3 minutes against real public sites (about 9 with a key). It starts its own copies of the service and covers requests, auth, a full import, stopping, restart, the timeout and the spend cap. With `ANTHROPIC_API_KEY` set it does one real import and build, about $3–5; without it, it checks that imports fail and say why.
 
 ## Deploy (Railway)
 

@@ -68,7 +68,9 @@ export async function shoot(browser, url, device, { hideBanners = false } = {}) 
       const shot = await page.screenshot();
       const h = Math.min(vh, total - at);
       if (h <= 0) break;
-      parts.push({ input: await sharp(shot).extract({ left: 0, top: 0, width: vw, height: h }).png().toBuffer(), left: 0, top: at });
+      // (A phone page wider than the screen makes the shot a different size than the viewport.)
+      const sm = await sharp(shot).metadata();
+      parts.push({ input: await sharp(shot).resize({ width: vw, height: Math.round(sm.height * vw / sm.width) }).extract({ left: 0, top: 0, width: vw, height: Math.min(h, Math.round(sm.height * vw / sm.width)) }).png().toBuffer(), left: 0, top: at });
       if (at + vh >= total) break;
     }
     const buf = await sharp({ create: { width: vw, height: total, channels: 3, background: '#fff' } }).composite(parts).png().toBuffer();
@@ -113,7 +115,9 @@ export async function buildSite({ siteDir, workDir, liveUrl, budgetUsd = 15, min
     await writeFile(path.join(workDir, 'original', 'pages.txt'), shown.map((p, i) => `${i}\t${p}`).join('\n') + '\n');
     await Promise.all(shown.map(async (p, i) => {
       for (const dev of ['desktop', 'phone']) {
-        const { buf } = await shoot(browser, origin + p, dev, { hideBanners: true }).catch(() => ({ buf: null }));
+        // A slow site can time out with every page loading at once: one more try.
+        let { buf } = await shoot(browser, origin + p, dev, { hideBanners: true }).catch(() => ({ buf: null }));
+        if (!buf) ({ buf } = await shoot(browser, origin + p, dev, { hideBanners: true }).catch((e) => { log({ captureFailed: origin + p, device: dev, error: String(e.message || e).slice(0, 200) }); return { buf: null }; }));
         if (buf) await writeFile(path.join(workDir, 'original', `${i}-${dev}.png`), buf);
       }
     }));
