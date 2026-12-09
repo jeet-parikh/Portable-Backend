@@ -26,7 +26,7 @@ import sharp from 'sharp';
 import { imageKey, slugify } from './dom.mjs';
 import './netguard.mjs';
 import { extractJson, hasApiKey, spent } from './llm.mjs';
-import { ALL_SHOWN, PALETTE_COLORS, normalizeSite } from './portable-site.mjs';
+import { ALL_SHOWN, PALETTE_COLORS, normalizeMenu, normalizeSite } from './portable-site.mjs';
 import { buildTheme, layoutTargets } from './theme.mjs';
 import { chromeOf, homeSectionsOf, labelsOf, linkFor, locationIn, menuFrom, readCrawl, projectLinks, richBlocks, richStatement, socialLinks } from './page-extras.mjs';
 
@@ -634,7 +634,26 @@ if (main) {
     try { node('crawl.mjs', url, '--layout', '--only', urls.join(','), '--out', run); } catch {}
     return buildTheme(run);
   });
-  const site = await step('convert to Portable', () => convert(theme));
+  const site = await step('convert to Portable', async () => {
+    const s = await convert(theme);
+    // The menu, read off the live page (folders and dropdowns included): truer than the layout's guess.
+    if (useModel) {
+      try {
+        const { readMenu } = await import('./menu.mjs');
+        const menu = await readMenu({ url: s.source.url || url, site: s });
+        if (menu) {
+          const ids = { projects: new Set(s.projects.map((p) => p.id)), pages: new Set(s.pages.map((p) => p.id)), sections: new Set(s.sections.map((x) => x.id)) };
+          const clean = normalizeMenu(menu, ids);
+          if (clean.length) {
+            console.log(`  menu: ${clean.map((m) => m.label + (m.children ? ` (${m.children.map((c) => c.label).join(', ')})` : '')).join(' | ')}`);
+            s.menu = clean;
+            await writeFile(path.join(out, 'site.json'), JSON.stringify(s, null, 2));
+          }
+        }
+      } catch (e) { console.log(`  menu: kept the measured one (${String(e.message).slice(0, 120)})`); }
+    }
+    return s;
+  });
   // The site as its own code, in their look (src/build/): an agent writes it from site.json,
   // looking at the original; checks send it back to fix what's wrong (3 tries). A theme that draws
   // the site is used even if some checks still fail: the artist touches it up by asking. One that
