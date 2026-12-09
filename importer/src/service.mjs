@@ -26,7 +26,9 @@
 //   MAX_CONCURRENT      imports at once (2; each runs its own browser)
 //   IMPORT_MAX_USD      model spend cap per import (3)
 //   IMPORT_TIMEOUT_MIN  an import still running after this is stopped (45)
-//   IMPORT_BUILD_MAX_USD  spend cap for building the site as its own code (15)
+//   IMPORT_BUILD_MAX_USD  spend cap for building the site as its own code (5)
+//   IMPORT_BUILD_MODEL    the building model (claude-sonnet-5-5)
+//   IMPORT_BUILD_REVIEWS  rounds of comparing with the original and fixing (3)
 //   IMPORTS_PER_DAY, IMPORTS_PER_VISITOR_HOUR, MAX_QUEUED   limits on starting imports (200, 6, 20; 0 = none)
 //   ANTHROPIC_API_KEY   the model; without it imports use the layout-only draft
 //   SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY   also store results in Supabase

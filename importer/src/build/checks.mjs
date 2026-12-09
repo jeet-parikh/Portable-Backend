@@ -36,7 +36,8 @@ export async function serveDir(dir) {
   });
   await new Promise((ok) => srv.listen(0, '127.0.0.1', ok));
   trustLocalPort(srv.address().port);
-  return { base: `http://127.0.0.1:${srv.address().port}`, close: () => new Promise((ok) => srv.close(ok)) };
+  return { base: `http://127.0.0.1:${srv.address().port}`, close: () => new Promise((ok) => { srv.close(() => ok()); srv.closeAllConnections(); }) };
+// (closeAllConnections: a browser streaming a video keeps its connection open, and close alone waits for it.)
 }
 
 export const DEVICES = { desktop: { viewport: { width: 1440, height: 900 }, isMobile: false, hasTouch: false }, phone: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } };

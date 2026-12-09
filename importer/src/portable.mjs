@@ -712,7 +712,7 @@ if (main) {
   await step('build their site', async () => {
     const { buildSite } = await import('./build/agent.mjs');
     const { renderSite, makeRelative } = await import('./build/render.mjs');
-    const r = await buildSite({ siteDir: out, workDir: path.join(run, 'build'), liveUrl: site.source.url, budgetUsd: Number(process.env.IMPORT_BUILD_MAX_USD || 15), onStep: (s) => console.log(`  ${s}`) })
+    const r = await buildSite({ siteDir: out, workDir: path.join(run, 'build'), liveUrl: site.source.url, budgetUsd: Number(process.env.IMPORT_BUILD_MAX_USD || 5), reviews: Number(process.env.IMPORT_BUILD_REVIEWS || 3), onStep: (s) => console.log(`  ${s}`) })
       .catch((e) => ({ ok: false, error: String(e.message || e), costUsd: 0 }));
     if (process.env.IMPORT_SPEND_FILE && r.costUsd) appendFileSync(process.env.IMPORT_SPEND_FILE, `${r.costUsd.toFixed(6)}\n`);
     await rm(path.join(run, 'theme'), { recursive: true, force: true });
@@ -740,4 +740,6 @@ if (main) {
   for (const n of site.notes) console.log(`  note: ${n}`);
   console.log(`  model spend: $${spent().toFixed(4)}${Number(process.env.IMPORT_MAX_USD) > 0 ? ` (cap $${Number(process.env.IMPORT_MAX_USD).toFixed(2)})` : ''}`);
   console.log(`  -> ${path.join(out, 'site.json')}`);
+  // Done: a browser left behind by a step must not keep the import running.
+  setTimeout(() => process.exit(0), 3000);
 }

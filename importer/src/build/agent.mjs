@@ -21,8 +21,9 @@ import { checkTheme, serveDir, DEVICES } from './checks.mjs';
 import { reviewSite } from './review.mjs';
 
 const here = path.dirname(new URL(import.meta.url).pathname);
-// IMPORT_BUILD_MODEL picks another model for the builder (e.g. claude-sonnet-5-5, half the price).
-export const MODEL = process.env.IMPORT_BUILD_MODEL || 'claude-opus-5-5';
+// The builder's model. Sonnet 5.5 with three review rounds came out about as close as Opus 5.5
+// with two, at about a third of the cost ($1.2 against $2 a site). IMPORT_BUILD_MODEL overrides it.
+export const MODEL = process.env.IMPORT_BUILD_MODEL || 'claude-sonnet-5-5';
 
 // Like the crawler (crawl.mjs): some builders (Cargo) send no pictures to a browser calling itself headless.
 const UA = {
@@ -229,7 +230,7 @@ export async function buildSite({ siteDir, workDir, liveUrl, budgetUsd = 15, min
       log({ review: review.verdict, issues: review.issues.length, costUsd: review.costUsd });
       const todo = review.issues.filter((i) => i.importance !== 'low');
       if (!todo.length) break;
-      prompt = `A reviewer compared your built pages with the original, side by side (the pictures are in review/: left the original, right yours; open them with Read). Their verdict: ${review.verdict}. Fix these differences, most important first. Check each fix with screenshot (and original or inspect when you need to measure), keep everything driven by the data, then build and run check again.\n${todo.map((i) => `- [${i.importance}] ${i.page} (${i.device}): ${i.what} Fix: ${i.fix}`).join('\n')}`;
+      prompt = `A reviewer compared your built pages with the original, side by side (the pictures are in review/: left the original, right yours; open them with Read). Their verdict: ${review.verdict}. Fix these differences, most important first. The reviewer's sizes are estimates from pictures: for any size, spacing, colour or font, measure the original with inspect and use its numbers. Check each fix with screenshot, keep everything driven by the data, then build and run check again.\n${todo.map((i) => `- [${i.importance}] ${i.page} (${i.device}): ${i.what} Fix: ${i.fix}`).join('\n')}`;
     }
     // The last round fixed what the reviewer saw: look once more, for the record.
     if (review && checks?.ok && review.issues.some((i) => i.importance !== 'low') && budgetUsd - agentUsd - reviewUsd > 0.3) {
@@ -244,8 +245,10 @@ export async function buildSite({ siteDir, workDir, liveUrl, budgetUsd = 15, min
     const notes = await readFile(path.join(themeDir, 'NOTES.md'), 'utf8').catch(() => '');
     return { ok: !!checks?.ok, themeDir, costUsd: +(agentUsd + reviewUsd).toFixed(3), seconds: Math.round((Date.now() - t0) / 1000), tries: attempt, reviewed, verdict: review?.verdict ?? null, issues: review?.issues ?? [], checks, notes };
   } finally {
-    await srv?.close();
-    await browser.close();
+    // Cleaning up must never hold the import: a build once hung here after it had finished.
+    const within = (p, ms) => Promise.race([p.catch(() => {}), new Promise((ok) => setTimeout(ok, ms).unref())]);
+    await within(browser.close(), 15000);
+    await within(srv ? srv.close() : Promise.resolve(), 5000);
   }
 }
 
