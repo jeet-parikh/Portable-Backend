@@ -254,6 +254,22 @@ async function sendFile(res, file) {
 }
 // A path under `base`, never outside it.
 const within = (base, rel) => { const f = path.resolve(base, '.' + path.sep + decodeURIComponent(rel)); return f.startsWith(base + path.sep) ? f : null; };
+/**
+ * Who is asking. The web app's proxy, the only caller with the token, checks the artist's Google
+ * sign-in and says who they are in x-portable-user (empty: signed out), x-portable-email and
+ * x-portable-admin ("1": may claim sites made before sign-in). Without x-portable-user the caller is
+ * the service itself (a script, an older proxy): trusted, as before.
+ */
+export function whoIs(req) {
+  const id = req.headers['x-portable-user'];
+  if (id === undefined) return { service: true };
+  return {
+    service: false,
+    id: String(id).slice(0, 200) || null,
+    email: String(req.headers['x-portable-email'] || '').slice(0, 320) || null,
+    admin: req.headers['x-portable-admin'] === '1',
+  };
+}
 function authorized(req) {
   if (!TOKEN) return true;
   const got = Buffer.from((req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
@@ -316,11 +332,13 @@ createServer(async (req, res) => {
     if (parts[0] === 's') return sites.servePublic(req, res, parts);
     if (!authorized(req)) return fail(res, 401, 'unauthorized');
 
-    if (parts[0] === 'sites') return sites.serve(req, res, parts, u);
+    const who = whoIs(req);
+    if (parts[0] === 'sites') return sites.serve(req, res, parts, u, who);
     if (parts[0] !== 'imports') return fail(res, 404, 'not found');
     if (parts.length === 1 && req.method === 'POST') {
       const b = await body(req).catch(() => null);
       if (!b) return fail(res, 400, 'Send JSON: {"url": "...", "owner": true}');
+      if (!who.service && !who.id) return fail(res, 401, 'Sign in first.');
       const url = normalUrl(String(b.url || ''));
       if (!url || !(await isPublicHost(new URL(url).hostname))) return fail(res, 400, 'That is not a public web address.');
       // For now the artist says the site is theirs; real checks come later.
@@ -330,12 +348,13 @@ createServer(async (req, res) => {
       // The same site already on its way: that import, not a second one.
       const going = [...jobs.values()].find((j) => j.url === url && (j.status === 'queued' || j.status === 'running'));
       if (going) return send(res, 200, view(going));
-      const by = typeof b.by === 'string' ? b.by.slice(0, 200) : null;
+      const by = who.service ? (typeof b.by === 'string' ? b.by.slice(0, 200) : null) : who.id;
       const no = refuse(req, by);
       if (no) return fail(res, 429, no);
       return send(res, 202, view(await create(url, by)));
     }
     if (parts.length === 1 && req.method === 'GET') {
+      if (!who.service) return fail(res, 404, 'not found');
       return send(res, 200, [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 100).map(view));
     }
     const id = safeId(parts[1] || '');
@@ -345,6 +364,7 @@ createServer(async (req, res) => {
 
     if (parts.length === 2 && req.method === 'GET') return send(res, 200, view(job));
     if (parts.length === 2 && req.method === 'DELETE') {
+      if (!who.service && job.by !== who.id) return fail(res, 404, 'no such import');
       if (job.status === 'queued') { job.status = 'stopped'; job.finishedAt = Date.now(); queue.splice(queue.indexOf(id), 1); await save(job); }
       else if (job.status === 'running') { job.status = 'stopped'; stopTree(running.get(id)); }
       return send(res, 200, view(job));
@@ -353,6 +373,7 @@ createServer(async (req, res) => {
     // Everything an import left behind (its log, what the crawler saw), in any
     // state: for finding out why an import went wrong.
     if (parts[2] === 'files') {
+      if (!who.service) return fail(res, 404, 'not found');
       if (parts.length === 3) {
         const all = await readdir(dirOf(id), { recursive: true, withFileTypes: true }).catch(() => []);
         return send(res, 200, all.filter((e) => e.isFile()).map((e) => path.relative(dirOf(id), path.join(e.parentPath, e.name))).filter((f) => !/(^|\/)media\//.test(f)).sort());
