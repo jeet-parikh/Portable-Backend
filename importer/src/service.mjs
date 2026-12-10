@@ -234,6 +234,9 @@ const sites = sitesFor({
     return { dir, site: await readJson(path.join(dir, 'site.json')) };
   },
 });
+// Test sites made before sign-in stay open to everyone signed in (sites.mjs).
+await sites.shareOldSites();
+
 // The newest finished import of the same site, so trying the same address again
 // doesn't import it all over (asked for with {"reuse": true}).
 const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } };
@@ -256,9 +259,8 @@ async function sendFile(res, file) {
 const within = (base, rel) => { const f = path.resolve(base, '.' + path.sep + decodeURIComponent(rel)); return f.startsWith(base + path.sep) ? f : null; };
 /**
  * Who is asking. The web app's proxy, the only caller with the token, checks the artist's Google
- * sign-in and says who they are in x-portable-user (empty: signed out), x-portable-email and
- * x-portable-admin ("1": may claim sites made before sign-in). Without x-portable-user the caller is
- * the service itself (a script, an older proxy): trusted, as before.
+ * sign-in and says who they are in x-portable-user (empty: signed out) and x-portable-email. Without
+ * x-portable-user the caller is the service itself (a script, an older proxy): trusted, as before.
  */
 export function whoIs(req) {
   const id = req.headers['x-portable-user'];
@@ -267,7 +269,6 @@ export function whoIs(req) {
     service: false,
     id: String(id).slice(0, 200) || null,
     email: String(req.headers['x-portable-email'] || '').slice(0, 320) || null,
-    admin: req.headers['x-portable-admin'] === '1',
   };
 }
 function authorized(req) {
