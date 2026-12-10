@@ -11,8 +11,15 @@
 //   live/       the published site: live/site.json and its pages, drawn with theme/.
 //               Replaced whole on each publish.
 //
-//   POST /sites                    {importId, slug, by}  make a site from a finished import
-//   GET  /sites?by=<user id>       the sites someone made
+//   POST /sites                    {importId, slug}  make a site from a finished import, owned by
+//                                  whoever is signed in
+//   GET  /sites                    the signed-in artist's sites, and the shared ones
+//
+// Who is asking comes from service.mjs (whoIs): the web app's proxy checks the artist's Google
+// sign-in. A signed-in artist reaches their own sites and shared ones; the service itself (no user)
+// reaches all, and may still list someone's with ?by=<user id> and make sites with {by}.
+// Shared (meta.shared): the test sites made before sign-in; anyone signed in can open and edit them.
+// Every site made since is private to whoever made it.
 //   GET  /sites/check/<slug>       {available}
 //   GET  /sites/<slug>             {meta, site, live}  live: the published site.json, or null
 //   PUT  /sites/<slug>             {site, pending?}    save the working copy
@@ -67,7 +74,7 @@ export function sitesFor({ dir, importSite }) {
   const saveMeta = (meta) => writeFile(path.join(home(meta.slug), 'meta.json'), JSON.stringify(meta, null, 1));
   const available = async (slug) => SLUG.test(slug) && !RESERVED.has(slug) && !(await stat(home(slug)).catch(() => null));
 
-  async function create({ importId, slug, by }) {
+  async function create({ importId, slug, by, email }) {
     const found = await importSite(importId);
     if (!found) return { error: [404, 'That import isn’t finished or doesn’t exist.'] };
     if (!(await available(slug))) return { error: [409, 'That address is taken.'] };
@@ -80,7 +87,7 @@ export function sitesFor({ dir, importSite }) {
     // The site's own code, as the import built it.
     await cp(path.join(found.dir, '..', 'theme'), path.join(dir, 'theme'), { recursive: true });
     const now = Date.now();
-    const meta = { slug, importId, url: site.source.url, owner: by || null, design: 'code', createdAt: now, updatedAt: now, publishedAt: null, pending: [] };
+    const meta = { slug, importId, url: site.source.url, owner: by || null, ownerEmail: email || null, shared: false, design: 'code', createdAt: now, updatedAt: now, publishedAt: null, pending: [] };
     await saveMeta(meta);
     // A new site goes live as it was imported, so the address works straight away.
     await publish(slug);
@@ -247,11 +254,29 @@ export function sitesFor({ dir, importSite }) {
     return { id };
   }
 
-  async function list(by) {
+  /**
+   * Once, when the service starts: sites made before sign-in (no `shared` yet) become shared, so the
+   * test sites stay open to everyone signed in. Sites made from then on are made with shared: false.
+   */
+  async function shareOldSites() {
+    let n = 0;
+    for (const slug of await readdir(root).catch(() => [])) {
+      await locked(slug, async () => {
+        const meta = await metaOf(slug);
+        if (!meta || 'shared' in meta) return;
+        meta.shared = true;
+        await saveMeta(meta);
+        n++;
+      });
+    }
+    if (n) console.log(`sites: ${n} made before sign-in are shared`);
+  }
+
+  async function list(by, { shared = false } = {}) {
     const out = [];
     for (const slug of await readdir(root).catch(() => [])) {
       const meta = await metaOf(slug);
-      if (meta && (!by || meta.owner === by)) out.push(meta);
+      if (meta && (!by || meta.owner === by || (shared && meta.shared))) out.push(meta);
     }
     return out.sort((a, b) => b.updatedAt - a.updatedAt);
   }
@@ -289,14 +314,19 @@ export function sitesFor({ dir, importSite }) {
   }
 
   /** The token-holding API: everything under /sites. */
-  async function serve(req, res, parts, url) {
-    if (parts.length === 1 && req.method === 'GET') return send(res, 200, await list(url.searchParams.get('by')));
+  async function serve(req, res, parts, url, who = { service: true }) {
+    if (!who.service && !who.id) return fail(res, 401, 'Sign in first.');
+    if (parts.length === 1 && req.method === 'GET') {
+      if (who.service) return send(res, 200, await list(url.searchParams.get('by')));
+      return send(res, 200, await list(who.id, { shared: true }));
+    }
     if (parts.length === 1 && req.method === 'POST') {
       const b = await json(req, 10000).catch(() => null);
       if (!b) return fail(res, 400, 'Send JSON: {"importId": "...", "slug": "..."}');
       const slug = String(b.slug || '').toLowerCase();
       if (!SLUG.test(slug)) return fail(res, 400, 'An address is 3 to 40 letters, numbers or dashes.');
-      const r = await create({ importId: String(b.importId || ''), slug, by: typeof b.by === 'string' ? b.by.slice(0, 200) : null });
+      const by = who.service ? (typeof b.by === 'string' ? b.by.slice(0, 200) : null) : who.id;
+      const r = await create({ importId: String(b.importId || ''), slug, by, email: who.service ? null : who.email });
       return r.error ? fail(res, ...r.error) : send(res, 201, r.site);
     }
     if (parts[1] === 'check' && parts.length === 3 && req.method === 'GET') {
@@ -304,7 +334,10 @@ export function sitesFor({ dir, importSite }) {
       return send(res, 200, { slug, available: await available(slug), reason: !SLUG.test(slug) ? 'invalid' : RESERVED.has(slug) ? 'reserved' : undefined });
     }
     const slug = parts[1];
-    if (!SLUG.test(slug || '') || !(await metaOf(slug))) return fail(res, 404, 'no such site');
+    const meta = SLUG.test(slug || '') ? await metaOf(slug) : null;
+    if (!meta) return fail(res, 404, 'no such site');
+    // Someone else's site is "no such site", the same as one that doesn't exist.
+    if (!who.service && !meta.shared && meta.owner !== who.id) return fail(res, 404, 'no such site');
 
     if (parts.length === 2 && req.method === 'GET') return send(res, 200, await read(slug));
     if (parts.length === 2 && req.method === 'PUT') {
@@ -393,5 +426,5 @@ export function sitesFor({ dir, importSite }) {
     return send(res, 200, relative(text, depth), TYPES[ext]);
   }
 
-  return { serve, servePublic, publish, read };
+  return { serve, servePublic, publish, read, shareOldSites };
 }
