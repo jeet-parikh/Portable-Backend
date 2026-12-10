@@ -121,6 +121,7 @@ export async function checkTheme({ siteDir, themeDir, workDir, browser }) {
   details.missingPages = missing.filter((h) => !(homeIs && h === d0.projectHref(d0.projects.get(homeIs) || {})));
   if (details.missingPages.length) failures.push(`These pages are not written by pages(site): ${details.missingPages.join(', ')}`);
   const before = (await Promise.all(built.pages.map((p) => readFile(path.join(out0, p.endsWith('/') ? p + 'index.html' : p), 'utf8').catch(() => '')))).join('\n');
+  if (/http-equiv\s*=\s*["']?refresh/i.test(before)) failures.push('A page sends visitors elsewhere (meta refresh): every page must be a real page the studio can show and edit.');
 
   // 3. studio edits
   const ew = path.join(workDir, 'check-edited');

@@ -14,6 +14,12 @@
 //          job's previewUrl gives the link, which needs no token, so it can
 //          sit in an <iframe>
 //   DELETE /imports/:id        stop a queued or running import
+//
+//   "Build one", for an artist with no site: the same job, made from their name, pictures and notes
+//   (src/fresh.mjs) instead of an address. Followed and kept like any import.
+//   POST   /imports            {kind: "new", name, notes}  -> 201 the job, status "draft"
+//   POST   /imports/:id/media  one picture (the body is the file; x-filename, x-index headers)
+//   POST   /imports/:id/start  -> 202 the job, queued
 //   GET    /health
 //   /sites/...                 artists' sites made from imports (sites.mjs)
 //   GET    /s/<slug>/<page>    a published site (no token)
@@ -44,7 +50,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { storageFor } from './storage.mjs';
 import { isPublicHost } from './netguard.mjs';
-import { sitesFor } from './sites.mjs';
+import { sitesFor, savePicture } from './sites.mjs';
 import { checkModel } from './llm.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -76,7 +82,7 @@ const save = (job) => writeFile(path.join(dirOf(job.id), 'job.json'), JSON.strin
 const SECRET = TOKEN || randomBytes(16).toString('hex');
 const previewKey = (id) => `${id}-${createHmac('sha256', SECRET).update(id).digest('hex').slice(0, 32)}`;
 const fromPreviewKey = (key) => { const id = safeId(key.split('-')[0]); return id && key.length === previewKey(id).length && timingSafeEqual(Buffer.from(key), Buffer.from(previewKey(id))) ? id : null; };
-const view = (job) => ({ ...job, log: undefined, previewUrl: job.status === 'done' ? `/preview/${previewKey(job.id)}/look/index.html` : undefined });
+const view = (job) => ({ ...job, log: undefined, pictures: undefined, notes: job.kind === 'new' ? undefined : job.notes, ...(job.kind === 'new' ? { pictureCount: job.pictures?.length || 0 } : {}), previewUrl: job.status === 'done' ? `/preview/${previewKey(job.id)}/look/index.html` : undefined });
 
 for (const id of await readdir(DATA).catch(() => [])) {
   const job = await readJson(path.join(dirOf(id), 'job.json'), null);
@@ -134,6 +140,17 @@ async function create(url, by) {
   return job;
 }
 
+// "Build one": a draft takes the artist's pictures, then starts like an import.
+const MAX_PICTURES = Number(process.env.NEW_MAX_PICTURES || 60);
+async function createDraft({ name, notes, by }) {
+  const id = randomBytes(8).toString('hex');
+  const job = { id, kind: 'new', url: '', name, notes, pictures: [], by: by || null, status: 'draft', step: null, steps: [], costUsd: 0, capUsd: MAX_USD, createdAt: Date.now() };
+  await mkdir(path.join(dirOf(id), 'portable', 'media'), { recursive: true });
+  jobs.set(id, job);
+  await save(job);
+  return job;
+}
+
 function pump() {
   while (running.size < MAX_CONCURRENT && queue.length) {
     const id = queue.shift();
@@ -145,6 +162,7 @@ function pump() {
 // The importer prints "✓ <step>  12.3s" as each step ends; the step under way
 // is the next one in this list.
 const STEPS = ['read every page', 'sort into projects and pages', 'measure the design', 'convert to Portable', 'build their site'];
+const NEW_STEPS = ['read your notes', 'arrange your work', 'build their site'];
 // An import is a tree of processes (importer, crawler, Chromium). Each runs in
 // its own process group so stopping it stops all of them.
 function stopTree(child) {
@@ -154,9 +172,11 @@ function stopTree(child) {
 }
 function start(job) {
   const out = dirOf(job.id);
-  Object.assign(job, { status: 'running', startedAt: Date.now(), step: STEPS[0] });
+  const steps = job.kind === 'new' ? NEW_STEPS : STEPS;
+  Object.assign(job, { status: 'running', startedAt: Date.now(), step: steps[0] });
   save(job);
-  const child = spawn(process.execPath, [path.join(here, 'portable.mjs'), job.url, '--out', out], {
+  const script = job.kind === 'new' ? ['fresh.mjs', '--out', out] : ['portable.mjs', job.url, '--out', out];
+  const child = spawn(process.execPath, [path.join(here, script[0]), ...script.slice(1)], {
     env: { ...process.env, IMPORT_MAX_USD: String(MAX_USD), IMPORT_SPEND_FILE: path.join(out, 'spend.log') },
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: true,
@@ -170,7 +190,7 @@ function start(job) {
       const name = done[1].replace(/ \(model\)$/, '');
       job.steps.push({ step: name, seconds: Number(done[2]) });
       // Smaller steps inside "convert" ("save 62 pictures") are listed but don't move it on.
-      if (STEPS.includes(name)) job.step = STEPS[STEPS.indexOf(name) + 1] ?? null;
+      if (steps.includes(name)) job.step = steps[steps.indexOf(name) + 1] ?? null;
       save(job);
     }
   };
@@ -189,7 +209,7 @@ function start(job) {
     else if (code === 0 && (await exists(path.join(out, 'portable', 'site.json')))) {
       const site = await readJson(path.join(out, 'portable', 'site.json'));
       job.counts = { projects: site.projects.length, works: site.works.length, pages: site.pages.length, sections: site.sections.length };
-      job.notes = site.notes;
+      if (job.kind !== 'new') job.notes = site.notes;
       job.modelUsed = /\(model\)/.test(log);
       // A site that came back with nothing in it was not read, whatever the importer says.
       if (!site.works.length && !site.pages.length && !site.sections.length) {
@@ -208,12 +228,12 @@ function start(job) {
       job.detail = log.trim().split('\n').slice(-3).join('\n');
     } else {
       job.status = 'failed';
-      if (/Couldn't build the site/.test(log)) job.error = 'We read your site but couldn’t build it this time. Try the import again.';
+      if (/Couldn't build the site/.test(log)) job.error = job.kind === 'new' ? 'We couldn’t build your site this time. Try again.' : 'We read your site but couldn’t build it this time. Try the import again.';
       job.error ||= `The import failed${signal ? ` (${signal})` : ''}.`;
       job.detail = log.trim().split('\n').slice(-6).join('\n');
     }
     await save(job);
-    console.log(`${job.id} ${job.status} ${job.url} ${job.seconds}s $${job.costUsd.toFixed(3)}`);
+    console.log(`${job.id} ${job.status} ${job.url || `new: ${job.name}`} ${job.seconds}s $${job.costUsd.toFixed(3)}`);
     pump();
   });
 }
@@ -340,6 +360,12 @@ createServer(async (req, res) => {
       const b = await body(req).catch(() => null);
       if (!b) return fail(res, 400, 'Send JSON: {"url": "...", "owner": true}');
       if (!who.service && !who.id) return fail(res, 401, 'Sign in first.');
+      if (b.kind === 'new') {
+        const name = String(b.name || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        if (!name) return fail(res, 400, 'Add your name.');
+        const by = who.service ? (typeof b.by === 'string' ? b.by.slice(0, 200) : null) : who.id;
+        return send(res, 201, view(await createDraft({ name, notes: String(b.notes || '').slice(0, 4000), by })));
+      }
       const url = normalUrl(String(b.url || ''));
       if (!url || !(await isPublicHost(new URL(url).hostname))) return fail(res, 400, 'That is not a public web address.');
       // For now the artist says the site is theirs; real checks come later.
@@ -364,6 +390,37 @@ createServer(async (req, res) => {
     const site = path.join(dirOf(id), 'portable');
 
     if (parts.length === 2 && req.method === 'GET') return send(res, 200, view(job));
+    // A "Build one" draft: its pictures, then start it.
+    if (job.kind === 'new' && req.method === 'POST' && (parts[2] === 'media' || parts[2] === 'start') && parts.length === 3) {
+      if (!who.service && job.by !== who.id) return fail(res, 404, 'no such import');
+      if (job.status !== 'draft') return fail(res, 409, 'This site is already being built.');
+      if (parts[2] === 'media') {
+        if (job.pictures.length >= MAX_PICTURES) return fail(res, 400, `Up to ${MAX_PICTURES} pictures for now; you can add more once your site is made.`);
+        const chunks = [];
+        let n = 0;
+        try { for await (const c of req) { n += c.length; if (n > 40e6) throw new Error('too large'); chunks.push(c); } }
+        catch { return fail(res, 413, 'Pictures can be up to 40 MB.'); }
+        let pic;
+        try { pic = await savePicture(Buffer.concat(chunks), path.join(dirOf(id), 'portable', 'media')); }
+        catch { return fail(res, 400, 'That file isn’t a picture we can read.'); }
+        let name = '';
+        try { name = decodeURIComponent(String(req.headers['x-filename'] || '')).slice(0, 200); } catch {}
+        const index = Number(req.headers['x-index']);
+        job.pictures.push({ ...pic, name, index: Number.isFinite(index) ? index : job.pictures.length });
+        await save(job);
+        return send(res, 201, pic);
+      }
+      if (!job.pictures.length) return fail(res, 400, 'Add at least one picture of your work.');
+      const no = refuse(req, job.by);
+      if (no) return fail(res, 429, no);
+      const pictures = [...job.pictures].sort((a, b) => a.index - b.index).map(({ index, ...p }) => p);
+      await writeFile(path.join(dirOf(id), 'request.json'), JSON.stringify({ name: job.name, notes: job.notes, pictures }, null, 1));
+      Object.assign(job, { status: 'queued' });
+      await save(job);
+      queue.push(id);
+      pump();
+      return send(res, 202, view(job));
+    }
     if (parts.length === 2 && req.method === 'DELETE') {
       if (!who.service && job.by !== who.id) return fail(res, 404, 'no such import');
       if (job.status === 'queued') { job.status = 'stopped'; job.finishedAt = Date.now(); queue.splice(queue.indexOf(id), 1); await save(job); }

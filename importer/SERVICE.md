@@ -31,6 +31,26 @@ All calls but `/health` and preview links need
 
 `POST /imports` also takes `"reuse": true`: if the same site (by host name) was imported before and finished, that import comes back (`200`) instead of a new one.
 
+### Build one
+
+For an artist with no site: Portable designs one from their name, pictures and notes (`src/fresh.mjs`).
+It is an import job like the others (`kind: "new"`, `url: ""`), followed with `GET /imports/:id`
+and kept with `POST /sites {importId}`, but it starts as a draft that takes the pictures first.
+
+| Call | What it does |
+|---|---|
+| `POST /imports` `{"kind": "new", "name": "...", "notes": "..."}` | Makes a draft (`201`, `status: "draft"`). Notes are optional, up to 4000 characters. |
+| `POST /imports/:id/media` | Body: one picture (up to 40 MB), saved as webp at most 2000px. Headers: `x-filename` (URL-encoded; a title is taken from it when it reads like one, "Blue hour, 2023.jpg"), `x-index` (its place in the artist's order). Up to 60 (`NEW_MAX_PICTURES`). |
+| `POST /imports/:id/start` | Queues the draft (`202`); the same limits as starting an import apply. |
+
+Steps: `read your notes` (a small model call pulls a bio, location, email, links or an About page out
+of the notes, when they give them), `arrange your work` (one project, "Selected Works", holding every
+picture in order, shown on the home page), `build their site`. The builder starts from Portable's own
+design (`src/build/starter/`, a one-page gallery that passes every check), shapes it to the notes, or
+without notes tunes it to the work (`src/build/BRIEF-NEW.md`), then a designer-reviewer looks it over
+(`reviewNewSite` in `src/build/review.mjs`). `NEW_BUILD_MAX_USD` (3) caps its spend, `NEW_BUILD_REVIEWS` (2)
+its review rounds.
+
 ### Sites
 
 What an import becomes once the artist keeps it (`src/sites.mjs`). Kept in `SITES_DIR` (default: `sites/` next to `DATA_DIR`).
