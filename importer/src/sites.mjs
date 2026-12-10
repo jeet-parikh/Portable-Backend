@@ -58,6 +58,17 @@ const readJson = async (f, d) => { try { return JSON.parse(await readFile(f, 'ut
 /** The thumbnail widths the studio asks for (?w=), at 1x and 2x screens. */
 const THUMB_WIDTHS = new Set([96, 192, 320, 640]);
 
+/** An uploaded picture, saved into `dir` as webp at most 2000px: {uri: 'media/<file>', width, height}. Throws if it isn't one. */
+export async function savePicture(buf, dir) {
+  const img = sharp(buf, { failOn: 'error', limitInputPixels: 120e6 }).rotate();
+  const { width = 0, height = 0 } = await img.metadata();
+  if (!width || !height) throw new Error('not a picture');
+  const out = await img.resize({ width: 2000, height: 2000, fit: 'inside', withoutEnlargement: true }).webp({ quality: 84 }).toBuffer({ resolveWithObject: true });
+  const name = `${randomBytes(6).toString('hex')}.webp`;
+  await writeFile(path.join(dir, name), out.data);
+  return { uri: `media/${name}`, width: out.info.width, height: out.info.height };
+}
+
 export function sitesFor({ dir, importSite }) {
   const root = path.resolve(dir);
   const home = (slug) => path.join(root, slug);
@@ -121,13 +132,7 @@ export function sitesFor({ dir, importSite }) {
 
   async function addMedia(slug, buf) {
     if (!(await metaOf(slug))) return null;
-    const img = sharp(buf, { failOn: 'error', limitInputPixels: 120e6 }).rotate();
-    const { width = 0, height = 0 } = await img.metadata();
-    if (!width || !height) throw new Error('not a picture');
-    const out = await img.resize({ width: 2000, height: 2000, fit: 'inside', withoutEnlargement: true }).webp({ quality: 84 }).toBuffer({ resolveWithObject: true });
-    const name = `${randomBytes(6).toString('hex')}.webp`;
-    await writeFile(path.join(home(slug), 'media', name), out.data);
-    return { uri: `media/${name}`, width: out.info.width, height: out.info.height };
+    return savePicture(buf, path.join(home(slug), 'media'));
   }
 
   async function publish(slug) {

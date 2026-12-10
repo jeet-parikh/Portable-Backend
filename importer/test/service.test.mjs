@@ -11,6 +11,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import sharp from 'sharp';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SERVICE = path.join(here, '..', 'src', 'service.mjs');
@@ -64,6 +65,31 @@ try {
   const model = (await api('GET', '/health', undefined, {})).json?.model;
   check(process.env.ANTHROPIC_API_KEY ? model === 'ok' : model === 'no key', 'health says whether the model key works', model || JSON.stringify(health));
 
+  // ---------- build one: a draft that takes pictures ----------
+  console.log('build one');
+  check((await api('POST', '/imports', { kind: 'new', name: '  ' })).status === 400, 'a new site needs a name');
+  const { status: dStatus, json: draft } = await api('POST', '/imports', { kind: 'new', name: 'Test Artist', notes: '' });
+  check(dStatus === 201 && draft?.status === 'draft', 'a new site starts as a draft', draft?.status);
+  check((await api('POST', `/imports/${draft.id}/start`)).status === 400, 'a draft with no pictures does not start');
+  const picture = await sharp({ create: { width: 600, height: 800, channels: 3, background: '#c8553d' } }).jpeg().toBuffer();
+  const up = await fetch(`${s.B}/imports/${draft.id}/media`, { method: 'POST', headers: { authorization: `Bearer ${TOKEN}`, 'x-filename': encodeURIComponent('Red field, 2024.jpg'), 'x-index': '0' }, body: picture });
+  const upJson = await up.json();
+  check(up.status === 201 && /^media\/[a-f0-9]+\.webp$/.test(upJson.uri) && upJson.width === 600, 'a picture is saved as webp', JSON.stringify(upJson));
+  const bad = await fetch(`${s.B}/imports/${draft.id}/media`, { method: 'POST', headers: { authorization: `Bearer ${TOKEN}` }, body: 'not a picture' });
+  check(bad.status === 400, 'a file that is not a picture is refused');
+  check((await api('GET', `/imports/${draft.id}`)).json?.pictureCount === 1, 'the draft counts its pictures');
+  const started = (await api('POST', `/imports/${draft.id}/start`)).json;
+  check(['queued', 'running'].includes(started?.status), 'a draft with pictures starts', started?.status);
+  check((await api('POST', `/imports/${draft.id}/start`)).status === 409, 'it starts only once');
+  if (process.env.ANTHROPIC_API_KEY) await api('DELETE', `/imports/${draft.id}`); // the build itself costs; test/fresh pieces cover it
+  else {
+    const ended = await until(api, draft.id, finished, 60000);
+    check(ended.status === 'failed' && /couldn’t build/i.test(ended.error || ''), 'without the model it fails and says so', ended.error);
+  }
+  const { titleFromFile } = await import('../src/fresh.mjs');
+  for (const [file, want] of [['Blue hour, 2023.jpg', 'Blue hour|2023'], ['IMG_4021.JPG', '|'], ['tidepool-study-2.png', 'Tidepool study 2|'], ['Screenshot 2025-01-02 at 10.11.png', '|'], ['night_garden (2021).webp', 'Night garden|2021']])
+    { const t = titleFromFile(file); check(`${t.title}|${t.year}` === want, `title from "${file}"`, `${t.title}|${t.year}`); }
+
   // ---------- one full import ----------
   console.log('a full import');
   const { json: job } = await api('POST', '/imports', { url: SITE, owner: true, by: 'test-user' });
@@ -97,7 +123,7 @@ try {
   check((await fetch(s.B + done.previewUrl.replace(/-[0-9a-f]{32}\//, '-' + '0'.repeat(32) + '/'))).status === 404, 'a forged preview link is 404');
   check((await fetch(s.B + done.previewUrl.replace('look/index.html', 'look/..%2F..%2Fjob.json'))).status === 404, 'the preview cannot reach other files');
   }
-  check((await api('GET', '/imports')).json?.length === 2, 'the list shows both imports');
+  check((await api('GET', '/imports')).json?.filter((j) => j.kind !== 'new').length === 2, 'the list shows both imports');
 
   // ---------- limits on starting ----------
   console.log('limits on starting');

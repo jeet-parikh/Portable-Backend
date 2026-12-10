@@ -19,7 +19,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { access, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
@@ -710,30 +709,8 @@ if (main) {
   // can't draw the site at all fails the import.
   if (!useModel) throw new Error('Building the site needs the model (ANTHROPIC_API_KEY), which is unavailable.');
   await step('build their site', async () => {
-    const { buildSite } = await import('./build/agent.mjs');
-    const { renderSite, makeRelative } = await import('./build/render.mjs');
-    const r = await buildSite({ siteDir: out, workDir: path.join(run, 'build'), liveUrl: site.source.url, budgetUsd: Number(process.env.IMPORT_BUILD_MAX_USD || 5), reviews: Number(process.env.IMPORT_BUILD_REVIEWS || 3), onStep: (s) => console.log(`  ${s}`) })
-      .catch((e) => ({ ok: false, error: String(e.message || e), costUsd: 0 }));
-    if (process.env.IMPORT_SPEND_FILE && r.costUsd) appendFileSync(process.env.IMPORT_SPEND_FILE, `${r.costUsd.toFixed(6)}\n`);
-    await rm(path.join(run, 'theme'), { recursive: true, force: true });
-    if (r.themeDir) await cp(r.themeDir, path.join(run, 'theme'), { recursive: true });
-    // The builder's working copies (three more copies of every picture: over 1 GB on a big site)
-    // are used by nothing after this. The reviews, screenshots and original captures stay.
-    for (const d of ['.check', 'media', 'out']) await rm(path.join(run, 'build', d), { recursive: true, force: true }).catch(() => {});
-    // The preview the artist checks before going on, drawn by the theme as the live site will be.
-    await rm(path.join(out, 'look'), { recursive: true, force: true });
-    let pages = 0, drawError = r.error || (r.themeDir ? null : 'no theme was written');
-    if (!drawError) {
-      try {
-        pages = (await renderSite({ siteDir: out, themeDir: path.join(run, 'theme'), outDir: path.join(out, 'look'), media: false })).pages?.length ?? 1;
-        await makeRelative(path.join(out, 'look'));
-      } catch (e) { drawError = e.message; }
-    }
-    const record = { ok: !drawError && pages > 0, checksPassed: r.ok, verdict: r.verdict ?? null, reviewed: r.reviewed ?? 0, costUsd: r.costUsd, seconds: r.seconds, tries: r.tries, failures: r.checks?.failures || [], issues: r.issues || [], error: drawError };
-    await mkdir(path.join(run, 'theme'), { recursive: true });
-    await writeFile(path.join(run, 'theme', 'build.json'), JSON.stringify(record, null, 1));
-    if (!record.ok) throw new Error(`Couldn't build the site: ${String(drawError || 'it draws no pages').slice(0, 300)}`);
-    console.log(`  built in ${r.seconds}s for $${r.costUsd}${r.ok ? '' : `; still open: ${record.failures.length} check(s), e.g. ${String(record.failures[0]).slice(0, 160)}`}`);
+    const { buildAndDraw } = await import('./build/finish.mjs');
+    await buildAndDraw({ run, out, liveUrl: site.source.url, budgetUsd: Number(process.env.IMPORT_BUILD_MAX_USD || 5), reviews: Number(process.env.IMPORT_BUILD_REVIEWS || 3) });
   });
   await writeFile(path.join(out, 'timings.json'), JSON.stringify({ url, seconds: site.source.seconds, costUsd: Math.round(spent() * 10000) / 10000, steps: timings }, null, 2));
 
